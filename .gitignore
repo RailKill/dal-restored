@@ -1,4 +1,5 @@
 screenshots/
 client/SAVE/
 client/XTrap/
-client/**.bak
+**.bak
+**.py

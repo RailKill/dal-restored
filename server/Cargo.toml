@@ -1,0 +1,17 @@
+[package]
+name = "dal-servers"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Mock servers for Darkness and Light launcher and client."
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+md-5 = "0.11"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
