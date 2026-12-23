@@ -89,10 +89,15 @@ impl Session {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 count += 1;
-                let body = payload::channel_list(&self_common.channels, &self_common.channel_ips);
+                let body = payload::channel_list(
+                    &self_common.channels,
+                    &self_common.channel_ips,
+                    &self_common.channel_loads,
+                    &self_common.channel_capacities,
+                );
                 log::log(&format!(
-                    "[ACCOUNT] >> pushing channel list (1004) #{count}: {:?}",
-                    self_common.channels
+                    "[ACCOUNT] >> pushing channel list (1004) #{count}: {:?} loads={:?} caps={:?}",
+                    self_common.channels, self_common.channel_loads, self_common.channel_capacities
                 ));
                 if let Err(err) = net::write_packet(&mut stream, OP_CHANNEL_LIST, &body) {
                     log::log(&format!("[ACCOUNT] !! channel push failed: {err}"));
@@ -216,6 +221,8 @@ fn run_session(session: &mut Session) -> io::Result<()> {
                     let body = payload::channel_list(
                         &session.common.channels,
                         &session.common.channel_ips,
+                        &session.common.channel_loads,
+                        &session.common.channel_capacities,
                     );
                     session.send(OP_CHANNEL_LIST, &body).ok();
                 }

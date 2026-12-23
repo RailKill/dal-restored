@@ -11,7 +11,11 @@ use crate::protocol::payload;
 /// Default IP advertised to the client for the account/game servers.
 pub const DEFAULT_IP: &str = "127.0.0.1";
 /// Default channels shown on the "Select a Channel" screen.
-pub const DEFAULT_CHANNELS: [&str; 3] = ["Channel 1", "Channel 2 [6/8]", "Channel 3"];
+pub const DEFAULT_CHANNELS: [&str; 3] = ["Channel 1", "Channel 2", "Channel 3"];
+/// Default current player counts per channel row (1004 row +0x33 u16).
+pub const DEFAULT_CHANNEL_LOADS: [u16; 3] = [2, 10, 24];
+/// Default channel capacities per row (1004 row +0x35 u16).
+pub const DEFAULT_CHANNEL_CAPACITIES: [u16; 3] = [10, 20, 30];
 /// Player's guild name (announced in the 3005 / 3028 / 1014 payloads and
 /// the 1007 roster records).
 pub const DEFAULT_GUILD: &str = payload::DEFAULT_GUILD_NAME;
@@ -40,6 +44,15 @@ pub struct CommonArgs {
     #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNEL_IPS.iter().map(|s| s.to_string()))]
     pub channel_ips: Vec<String>,
 
+    /// Current player load per channel row (1004 row +0x33 u16, parallel to
+    /// --channels).
+    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNEL_LOADS)]
+    pub channel_loads: Vec<u16>,
+
+    /// Capacity per channel row (1004 row +0x35 u16, parallel to --channels).
+    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNEL_CAPACITIES)]
+    pub channel_capacities: Vec<u16>,
+
     /// Character name seeded into the room block and result data.
     #[arg(long, default_value = DEFAULT_CHARACTER)]
     pub character: String,
@@ -59,6 +72,8 @@ impl Default for CommonArgs {
             channels: DEFAULT_CHANNELS.iter().map(|s| s.to_string()).collect(),
             room: DEFAULT_GUILD.into(),
             channel_ips: DEFAULT_CHANNEL_IPS.iter().map(|s| s.to_string()).collect(),
+            channel_loads: DEFAULT_CHANNEL_LOADS.to_vec(),
+            channel_capacities: DEFAULT_CHANNEL_CAPACITIES.to_vec(),
             character: DEFAULT_CHARACTER.into(),
             map_id: payload::DEFAULT_MAP_ID,
         }

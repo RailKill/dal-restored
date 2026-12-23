@@ -902,21 +902,29 @@ pub fn gameplay_spawn_hero(
 ///
 /// The client copies 0x23C (570) bytes to `this+0x908` and walks 10 rows of
 /// 57 bytes: `+0x00` NUL-terminated channel name (empty row = disabled),
-/// `+0x21` NUL-terminated game-server IP dialed on port 10003. Each row
-/// gets its own IP (parallel `ips` slice) so Join can be tested against
-/// different endpoints. Note: the 57-byte row is fully consumed by name
-/// (33 B) + IP (24 B) -- the 1004 payload carries no separate fullness
-/// field; if the client shows one it is derived client-side or must be
-/// embedded in the channel-name string.
-pub fn channel_list(channels: &[String], ips: &[String]) -> Vec<u8> {
+/// `+0x21` NUL-terminated game-server IP dialed on port 10003 (17 chars +
+/// NUL, through `+0x32`), `+0x33` u16 current load, `+0x35` u16 capacity.
+/// `FUN_00438000` reads both u16s and computes load/capacity to drive the
+/// per-row status/gauge widget. Each row gets its own IP (parallel `ips`
+/// slice) so Join can be tested against different endpoints.
+pub fn channel_list(
+    channels: &[String],
+    ips: &[String],
+    loads: &[u16],
+    capacities: &[u16],
+) -> Vec<u8> {
     let mut payload = Vec::with_capacity(10 * 57);
     for index in 0..10 {
         let mut entry = vec![0u8; 57];
         if let Some(channel) = channels.get(index) {
             write_ansi(&mut entry, 0x00, channel, 32);
             if let Some(ip) = ips.get(index) {
-                write_ansi(&mut entry, 0x21, ip, 23);
+                write_ansi(&mut entry, 0x21, ip, 17);
             }
+            let load = loads.get(index).copied().unwrap_or(0);
+            let capacity = capacities.get(index).copied().unwrap_or(0);
+            entry[0x33..0x35].copy_from_slice(&load.to_le_bytes());
+            entry[0x35..0x37].copy_from_slice(&capacity.to_le_bytes());
         }
         payload.extend(entry);
     }
@@ -1343,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_list_is_570_bytes_with_ips() {
+    fn channel_list_is_570_bytes_with_ips_and_capacity() {
         let channels: Vec<String> = ["Channel 1", "Channel 2", "Channel 3"]
             .iter()
             .map(|s| s.to_string())
@@ -1352,13 +1360,26 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let payload = channel_list(&channels, &ips);
+        let loads = [2u16, 10, 24];
+        let capacities = [10u16, 20, 30];
+        let payload = channel_list(&channels, &ips, &loads, &capacities);
         assert_eq!(payload.len(), 570);
         assert_eq!(&payload[0..9], b"Channel 1");
         assert_eq!(&payload[0x21..0x2A], b"127.0.0.1");
         assert_eq!(&payload[57 + 0x21..57 + 0x2A], b"127.0.0.2");
         assert_eq!(&payload[114 + 0x21..114 + 0x2A], b"127.0.0.3");
         assert_eq!(&payload[57..64], b"Channel");
+        for row in 0..3 {
+            let base = row * 57;
+            assert_eq!(
+                u16::from_le_bytes(payload[base + 0x33..base + 0x35].try_into().unwrap()),
+                loads[row]
+            );
+            assert_eq!(
+                u16::from_le_bytes(payload[base + 0x35..base + 0x37].try_into().unwrap()),
+                capacities[row]
+            );
+        }
         // Row 3 and beyond stay zero-filled (disabled rows).
         assert!(payload[171..].iter().all(|&b| b == 0));
     }
