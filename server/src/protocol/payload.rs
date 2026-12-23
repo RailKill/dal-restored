@@ -357,7 +357,8 @@ pub fn friend_list_update(rows: &[FriendRow]) -> Vec<u8> {
 /// `FUN_00445E00` renderer (row stride 0x33, 10 rows per page). Offsets
 /// verified in the assembly at `0x445FEA..0x4464CA`:
 ///
-/// * `+0x00` room number u16 (rendered `%03d` of value + 1)
+/// * `+0x00` room number/index u16 (global zero-based list slot; rendered
+///   `%03d` of value + 1; present even on empty slots)
 /// * `+0x02` status u16: 0 = empty slot, 1 = waiting, 2 = playing, with the
 ///   0x02000000 style bit set; only status >= 1 renders name/players
 /// * `+0x04` room name, NUL-terminated ANSI (region ends at +0x23)
@@ -369,7 +370,6 @@ pub fn friend_list_update(rows: &[FriendRow]) -> Vec<u8> {
 /// * `+0x32` byte == 1 shows the random team widget
 #[derive(Debug, Clone)]
 pub struct WaitingRoomRow {
-    pub number: u16,
     pub status: u16,
     pub name: String,
     pub players: u16,
@@ -382,27 +382,62 @@ pub struct WaitingRoomRow {
 }
 
 /// Opcode-1006 (0x3EE) payload -- the lobby "Waiting Room" list answering
+/// Write one 51-byte 1006 row: explicit room index at `+0x00` plus fields.
+fn write_waiting_room_row(r: &mut [u8], number: u16, row: &WaitingRoomRow) {
+    r[0x00..0x02].copy_from_slice(&number.to_le_bytes());
+    r[0x02..0x04].copy_from_slice(&row.status.to_le_bytes());
+    // Name region is +0x04..+0x23 (31 B); cap at 30 so the NUL at +0x22
+    // keeps sprintf("%s") inside the row.
+    write_ansi(r, 0x04, &row.name, 0x1E);
+    r[0x23..0x25].copy_from_slice(&row.players.to_le_bytes());
+    r[0x25..0x27].copy_from_slice(&row.players_max.to_le_bytes());
+    r[0x27..0x2B].copy_from_slice(&row.rank_min.to_le_bytes());
+    r[0x2B..0x2F].copy_from_slice(&row.rank_max.to_le_bytes());
+    r[0x2F] = u8::from(row.has_password);
+    r[0x30] = row.mode;
+    r[0x32] = u8::from(row.is_random_team);
+}
+
 /// 1005. The pump (handler case `0x3EE` in `FUN_00444C00`) copies the raw
 /// 510-byte block (127 dwords + 1 word, no flag byte) to `ctx+0x980` and
 /// `FUN_00445E00` renders 10 rows x 51 bytes (No. / Mode / Room Name /
-/// Players / Status). Rows beyond `rows.len()` stay zeroed (kind 0 = empty
-/// slot; the client blanks empty rows itself on the W.R. tab).
-pub fn waiting_room_page(rows: &[WaitingRoomRow]) -> Vec<u8> {
-    let mut payload = vec![0u8; 10 * 0x33];
-    for (index, row) in rows.iter().enumerate().take(10) {
-        let r = &mut payload[index * 0x33..(index + 1) * 0x33];
-        r[0x00..0x02].copy_from_slice(&row.number.to_le_bytes());
-        r[0x02..0x04].copy_from_slice(&row.status.to_le_bytes());
-        // Name region is +0x04..+0x23 (31 B); cap at 30 so the NUL at +0x22
-        // keeps sprintf("%s") inside the row.
-        write_ansi(r, 0x04, &row.name, 0x1E);
-        r[0x23..0x25].copy_from_slice(&row.players.to_le_bytes());
-        r[0x25..0x27].copy_from_slice(&row.players_max.to_le_bytes());
-        r[0x27..0x2B].copy_from_slice(&row.rank_min.to_le_bytes());
-        r[0x2B..0x2F].copy_from_slice(&row.rank_max.to_le_bytes());
-        r[0x2F] = u8::from(row.has_password);
-        r[0x30] = row.mode;
-        r[0x32] = u8::from(row.is_random_team);
+/// Players / Status). `page` is the 0-based page field from request 1005.
+/// Every one of the 10 rows gets its global zero-based room index at `+0x00`
+/// (`page * 10 + slot`), including empty slots, so numbering continues across
+/// pages. Occupied slots fill the remaining row fields; empty slots keep the
+/// rest zeroed (status 0). Used for the All tab (filter 0).
+pub fn waiting_room_page(page: u16, rows: &[Option<WaitingRoomRow>]) -> Vec<u8> {
+    const ROWS_PER_PAGE: u16 = 10;
+    let mut payload = vec![0u8; ROWS_PER_PAGE as usize * 0x33];
+    let base_index = page.saturating_mul(ROWS_PER_PAGE);
+    for slot in 0..ROWS_PER_PAGE as usize {
+        let r = &mut payload[slot * 0x33..(slot + 1) * 0x33];
+        let number = base_index.saturating_add(slot as u16);
+        r[0x00..0x02].copy_from_slice(&number.to_le_bytes());
+        let Some(row) = rows.get(slot).and_then(Option::as_ref) else {
+            continue;
+        };
+        write_waiting_room_row(r, number, row);
+    }
+    debug_assert_eq!(payload.len(), 510);
+    payload
+}
+
+/// Filtered W.R tab (filter 1) 1006 page: qualifying rooms are packed from
+/// row 0 with no gaps, each keeping its real store index at `+0x00` so join
+/// selection still references the correct room. Unused rows are all-zero
+/// empty slots (status 0, index 0), so an out-of-range page is a clean list of
+/// 10 empty slots rather than a zero-length payload.
+pub fn waiting_room_filtered_page(page: u16, rooms: &[(u16, WaitingRoomRow)]) -> Vec<u8> {
+    const ROWS_PER_PAGE: u16 = 10;
+    let mut payload = vec![0u8; ROWS_PER_PAGE as usize * 0x33];
+    let base = page as usize * ROWS_PER_PAGE as usize;
+    for slot in 0..ROWS_PER_PAGE as usize {
+        let Some((number, row)) = rooms.get(base + slot) else {
+            break;
+        };
+        let r = &mut payload[slot * 0x33..(slot + 1) * 0x33];
+        write_waiting_room_row(r, *number, row);
     }
     debug_assert_eq!(payload.len(), 510);
     payload
@@ -1069,33 +1104,72 @@ mod tests {
 
     #[test]
     fn waiting_room_page_is_510_bytes_with_rows() {
-        let rows = vec![WaitingRoomRow {
-            number: 4,
-            status: 1,
-            name: "Room".to_string(),
-            players: 7,
-            players_max: 12,
-            rank_min: 10,
-            rank_max: 50,
-            has_password: false,
-            mode: 2,
-            is_random_team: true,
-        }];
-        let payload = waiting_room_page(&rows);
+        let rows = vec![
+            None,
+            Some(WaitingRoomRow {
+                status: 1,
+                name: "Room".to_string(),
+                players: 7,
+                players_max: 12,
+                rank_min: 10,
+                rank_max: 50,
+                has_password: false,
+                mode: 2,
+                is_random_team: true,
+            }),
+        ];
+        let payload = waiting_room_page(1, &rows);
         assert_eq!(payload.len(), 510);
-        // Row 0 field offsets (row stride 0x33).
-        assert_eq!(&payload[0x00..0x02], &4u16.to_le_bytes());
-        assert_eq!(&payload[0x02..0x04], &1u16.to_le_bytes());
-        assert_eq!(&payload[0x04..0x09], b"Room\0");
-        assert_eq!(&payload[0x23..0x25], &7u16.to_le_bytes());
-        assert_eq!(&payload[0x25..0x27], &12u16.to_le_bytes());
-        assert_eq!(&payload[0x27..0x2B], &10u32.to_le_bytes());
-        assert_eq!(&payload[0x2B..0x2F], &50u32.to_le_bytes());
-        assert_eq!(payload[0x2F], 0);
-        assert_eq!(payload[0x30], 2);
-        assert_eq!(payload[0x32], 1);
-        // Row 1 stays zeroed (kind 0 = empty slot).
-        assert!(payload[0x33..0x66].iter().all(|&b| b == 0));
+        // Row 0 is empty but still carries its global index (page 1 -> 10).
+        assert_eq!(&payload[0x00..0x02], &10u16.to_le_bytes());
+        assert!(payload[0x02..0x33].iter().all(|&b| b == 0));
+        // Row 1 field offsets (row stride 0x33), index 11.
+        let row = &payload[0x33..0x66];
+        assert_eq!(&row[0x00..0x02], &11u16.to_le_bytes());
+        assert_eq!(&row[0x02..0x04], &1u16.to_le_bytes());
+        assert_eq!(&row[0x04..0x09], b"Room\0");
+        assert_eq!(&row[0x23..0x25], &7u16.to_le_bytes());
+        assert_eq!(&row[0x25..0x27], &12u16.to_le_bytes());
+        assert_eq!(&row[0x27..0x2B], &10u32.to_le_bytes());
+        assert_eq!(&row[0x2B..0x2F], &50u32.to_le_bytes());
+        assert_eq!(row[0x2F], 0);
+        assert_eq!(row[0x30], 2);
+        assert_eq!(row[0x32], 1);
+        // Row 2 is empty with index 12; numbers continue through the page.
+        assert_eq!(&payload[0x66..0x68], &12u16.to_le_bytes());
+        assert!(payload[0x68..0x99].iter().all(|&b| b == 0));
+        let last = 9 * 0x33;
+        assert_eq!(&payload[last..last + 2], &19u16.to_le_bytes());
+    }
+
+    #[test]
+    fn filtered_wr_page_packs_rows_and_empty_pages_are_zero_slots() {
+        let row = |name: &str| WaitingRoomRow {
+            status: 1,
+            name: name.to_string(),
+            players: 2,
+            players_max: 12,
+            rank_min: 0,
+            rank_max: 0,
+            has_password: false,
+            mode: 1,
+            is_random_team: false,
+        };
+        let rooms = vec![(0u16, row("A")), (3u16, row("B")), (5u16, row("C"))];
+        let payload = waiting_room_filtered_page(0, &rooms);
+        assert_eq!(payload.len(), 510);
+        assert_eq!(&payload[0x00..0x02], &0u16.to_le_bytes());
+        assert_eq!(&payload[0x04..0x06], b"A\0");
+        // Packed row 1 carries room index 3 (no gap row for index 1/2).
+        assert_eq!(&payload[0x33..0x35], &3u16.to_le_bytes());
+        assert_eq!(&payload[0x33 + 0x04..0x33 + 0x06], b"B\0");
+        assert_eq!(&payload[0x66..0x68], &5u16.to_le_bytes());
+        // Trailing rows are fully zeroed empty slots.
+        assert!(payload[0x99..].iter().all(|&b| b == 0));
+        // Page 2 is a 510-byte list of 10 fully empty slots.
+        assert!(waiting_room_filtered_page(1, &rooms)
+            .iter()
+            .all(|&b| b == 0));
     }
 
     #[test]
@@ -1292,7 +1366,10 @@ mod tests {
         let block = roster_block(&players, true, &room);
         assert_eq!(block[0x38], 6);
         assert_eq!(block[0x39], 1);
-        assert_eq!(block[ROSTER_SLOT_OFFSET + 5 * SLOT_ENTRY_LEN], SLOT_OCCUPIED);
+        assert_eq!(
+            block[ROSTER_SLOT_OFFSET + 5 * SLOT_ENTRY_LEN],
+            SLOT_OCCUPIED
+        );
         assert_eq!(block[ROSTER_SLOT_OFFSET + 6 * SLOT_ENTRY_LEN], SLOT_CLOSED);
         assert_eq!(block[ROSTER_SLOT_OFFSET + 11 * SLOT_ENTRY_LEN], SLOT_CLOSED);
         let state = slot_state(&players, &room);

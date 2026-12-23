@@ -17,7 +17,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
@@ -49,14 +49,13 @@ const ROOM_UPDATE_DELAY: Duration = Duration::from_millis(100);
 /// room-join roster.
 const FRIEND_NAMES: [&str; 4] = ["fren 1", "FRIEND_TWO", "fRENz3", "baabaa4"];
 
-/// Demo rows for the 1006 waiting-room list (lobby "Waiting Room" panel).
-/// One page = 10 rows; `number` renders as %03d of value+1, status 1 = waiting,
-/// 2 = playing, 0 = empty. Exercises the rank-range display (row 1),
-/// the lock badge (row 2) and the hidden-status flag (row 3).
+/// Demo rows seeded into the in-memory 1006 waiting-room store (lobby
+/// "Waiting Room" panel). One page = 10 rows; status 1 = waiting, 2 = playing,
+/// 0 = empty. Exercises the rank-range display (row 1), the lock badge
+/// (row 2) and the hidden-status flag (row 3).
 fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
     vec![
         payload::WaitingRoomRow {
-            number: 0,
             status: 1,
             name: "Siege Arena".to_string(),
             players: 7,
@@ -68,7 +67,6 @@ fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
             is_random_team: false,
         },
         payload::WaitingRoomRow {
-            number: 1,
             status: 1,
             name: "Dark Prophet".to_string(),
             players: 3,
@@ -80,7 +78,6 @@ fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
             is_random_team: false,
         },
         payload::WaitingRoomRow {
-            number: 2,
             status: 1,
             name: "Test Room 03".to_string(),
             players: 12,
@@ -88,11 +85,10 @@ fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
             rank_min: 1,
             rank_max: 100,
             has_password: false,
-            mode: 2,
+            mode: 0,
             is_random_team: true,
         },
         payload::WaitingRoomRow {
-            number: 3,
             status: 1,
             name: "Noob Hut".to_string(),
             players: 1,
@@ -100,11 +96,10 @@ fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
             rank_min: 1,
             rank_max: 100,
             has_password: true,
-            mode: 3,
+            mode: 1,
             is_random_team: false,
         },
         payload::WaitingRoomRow {
-            number: 4,
             status: 2,
             name: "Full Game".to_string(),
             players: 12,
@@ -116,7 +111,6 @@ fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
             is_random_team: false,
         },
         payload::WaitingRoomRow {
-            number: 5,
             status: 1,
             name: "Long Room Name Here".to_string(),
             players: 5,
@@ -128,6 +122,69 @@ fn demo_waiting_rooms() -> Vec<payload::WaitingRoomRow> {
             is_random_team: false,
         },
     ]
+}
+
+/// Client page selector spans pages 1..=99 (0-based page field 0..=98),
+/// 10 rows per page -> 990 room slots.
+const WAITING_ROOM_PAGES: u16 = 99;
+const WAITING_ROOM_ROWS_PER_PAGE: u16 = 10;
+const MAX_WAITING_ROOMS: usize = (WAITING_ROOM_PAGES * WAITING_ROOM_ROWS_PER_PAGE) as usize;
+
+/// In-memory waiting-room table shared by every game connection. Each entry
+/// is a globally indexed room slot (0..MAX_WAITING_ROOMS); empty slots still
+/// occupy their index in the list numbering, and `insert` reuses the first
+/// free slot after a room is removed.
+struct WaitingRoomStore {
+    rooms: Vec<Option<payload::WaitingRoomRow>>,
+}
+
+impl WaitingRoomStore {
+    fn new() -> Self {
+        let mut rooms = vec![None; MAX_WAITING_ROOMS];
+        for (index, row) in demo_waiting_rooms().into_iter().enumerate() {
+            rooms[index] = Some(row);
+        }
+        Self { rooms }
+    }
+
+    fn insert(&mut self, row: payload::WaitingRoomRow) -> Option<u16> {
+        let index = self.rooms.iter().position(Option::is_none)?;
+        self.rooms[index] = Some(row);
+        Some(index as u16)
+    }
+
+    fn remove(&mut self, index: u16) {
+        if let Some(slot) = self.rooms.get_mut(index as usize) {
+            *slot = None;
+        }
+    }
+
+    fn page(&self, page: u16) -> Vec<Option<payload::WaitingRoomRow>> {
+        let start = page as usize * WAITING_ROOM_ROWS_PER_PAGE as usize;
+        (0..WAITING_ROOM_ROWS_PER_PAGE as usize)
+            .map(|slot| self.rooms.get(start + slot).cloned().flatten())
+            .collect()
+    }
+
+    /// All W.R-visible rooms in ascending store-index order, packed for the
+    /// filtered (filter 1) pagination view.
+    fn waiting_rooms(&self) -> Vec<(u16, payload::WaitingRoomRow)> {
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                row.as_ref()
+                    .filter(|row| listed_on_wr_tab(row))
+                    .map(|row| (index as u16, row.clone()))
+            })
+            .collect()
+    }
+}
+
+/// W.R tab visibility: room exists and is waiting (not empty/playing), has at
+/// least one player, and still has free player slots (not full).
+fn listed_on_wr_tab(row: &payload::WaitingRoomRow) -> bool {
+    row.status == 1 && row.players > 0 && row.players < row.players_max
 }
 
 /// Demo rows for the 3025 waiting-room list (kind 1 = magenta/waiting,
@@ -167,14 +224,19 @@ pub struct Args {
     pub common: CommonArgs,
 }
 
-fn handle(stream: TcpStream, addr: SocketAddr, common: Arc<CommonArgs>) {
+fn handle(
+    stream: TcpStream,
+    addr: SocketAddr,
+    common: Arc<CommonArgs>,
+    rooms: Arc<Mutex<WaitingRoomStore>>,
+) {
     let mut stream = stream;
     log::log(&format!(
         "[GAME] connection from {}  (port {DEFAULT_PORT})",
         addr_string(addr)
     ));
 
-    if let Err(err) = run_session(&mut stream, &common) {
+    if let Err(err) = run_session(&mut stream, &common, &rooms) {
         log::log(&format!("[GAME] connection error: {err}"));
     }
     log::log(&format!(
@@ -230,7 +292,7 @@ fn default_map_for_mode(mode: u8, fallback: u16) -> u16 {
 /// Battle of SEA maps have explicit faction titles.
 fn map_rules(map_id: u16) -> (u8, u8) {
     match map_id {
-        1 | 2 => (12, 2),  // First Blood / Bridgehead: PVP Dark vs Light
+        1 | 2 => (12, 2), // First Blood / Bridgehead: PVP Dark vs Light
         5 => (12, 0),     // Battle of SEA (Darkness): PVM Darkness
         6 => (12, 1),     // Battle of SEA (Light): PVM Light
         7 => (6, 1),      // Road to the Kingdom: 6 player spawn markers
@@ -256,8 +318,7 @@ fn build_roster(common: &CommonArgs, max_players: u8) -> Vec<payload::Character>
     let mut local = payload::Character::new(&common.character);
     local.guild_name = common.room.clone();
     let mut players = vec![local];
-    let count = (max_players as usize)
-        .clamp(1, payload::ROSTER_SLOTS);
+    let count = (max_players as usize).clamp(1, payload::ROSTER_SLOTS);
     players.extend((1..count).map(|index| {
         let mut character = payload::Character::new(format!("Player {index:02}"));
         character.class = 1 + (index % 4) as u8;
@@ -300,11 +361,7 @@ fn broadcast_player_presence(
         &payload::hero_state(&hashes, &states),
     )?;
     let roster = build_roster(common, room.max_players);
-    send(
-        stream,
-        OP_SLOT_STATE,
-        &payload::slot_state(&roster, room),
-    )?;
+    send(stream, OP_SLOT_STATE, &payload::slot_state(&roster, room))?;
     log::log(&format!(
         "[GAME]     >> broadcast 1019 hero-state ({} occupied slot(s)) + 1008 slot-state (roster, max {})",
         room.max_players, room.max_players
@@ -312,7 +369,11 @@ fn broadcast_player_presence(
     Ok(())
 }
 
-fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
+fn run_session(
+    stream: &mut TcpStream,
+    common: &CommonArgs,
+    rooms: &Mutex<WaitingRoomStore>,
+) -> io::Result<()> {
     let challenge = random::challenge();
     log::log(&format!("[GAME] generated challenge = {}", hex(&challenge)));
     let mut payload = Vec::with_capacity(16);
@@ -352,6 +413,9 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
     // send it back so the client's wire decoder queues the local event that
     // hides the waiting dialog and sets `screen+8=1`.
     let mut gameplay_confirm_sent = false;
+    // Index assigned to a room this session created, so leaving the room
+    // frees that waiting-room slot again.
+    let mut current_room_index: Option<u16> = None;
     while let Some(packet) = net::read_packet(stream)? {
         log::log(&format!(
             "[GAME] <-- RECV opcode={} (0x{:X}) len={}",
@@ -472,9 +536,29 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 room_info.map_id = map_id;
                 apply_map_rules(&mut room_info, map_id);
 
+                let waiting_row = payload::WaitingRoomRow {
+                    status: 1,
+                    name: room_name.clone(),
+                    players: 1,
+                    players_max: room_info.max_players as u16,
+                    rank_min: room_info.rank_lock_from as u32,
+                    rank_max: room_info.rank_lock_to as u32,
+                    has_password: !room_info.password.is_empty(),
+                    mode: room_info.mode,
+                    is_random_team: room_info.is_random_team,
+                };
+                let Some(room_index) = rooms.lock().unwrap().insert(waiting_row) else {
+                    log::log("[GAME] !! waiting-room store is full; rejecting room create");
+                    send(stream, OP_ROOM_CREATE_RES, &[0u8, 1, 0, 0])?;
+                    continue;
+                };
+                current_room_index = Some(room_index);
+                room_info.number = u32::from(room_index) + 1;
+
                 log::log(&format!(
                     "[GAME] >> room-create request (name={room_name:?}, mode={room_mode}); \
-                          sending 3006 (room creation response) + 1007 + 1008"
+                          assigned room_index={room_index}; sending 3006 (room creation \
+                          response) + 1007 + 1008"
                 ));
 
                 // 3006 reply payload (client handler in lobby pump, opcode
@@ -484,8 +568,6 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 //           routed to FUN_0041cf80 -> MSG_LOBBY_* message
                 //   [2..3] room_index: u16 LE -- on success stored to app+0x7038
                 // Success path also calls FUN_00444b40 (proceed to room join).
-                // Room-index value is arbitrary for now (user-confirmed).
-                let room_index: u16 = 0;
                 let res_3006 = [
                     1u8,  // result = success
                     0x00, // reason = none
@@ -538,6 +620,7 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                     "[GAME] >> room-join request (2007, UNVERIFIED PROBE payload); \
                           sending 3007 (room join response) + 3028 (guild update) + 1007 + 1008",
                 );
+                current_room_index = None;
                 let room_index: u16 = 0;
                 let res_3007 = [
                     1u8,  // result = success
@@ -645,6 +728,12 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                     *packet.payload.first().unwrap_or(&0),
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
+                if let Some(index) = current_room_index.take() {
+                    rooms.lock().unwrap().remove(index);
+                    log::log(&format!(
+                        "[GAME] >> freed waiting-room index {index} (leave room)"
+                    ));
+                }
                 log::log(&format!(
                     "[GAME] >> game/room exit request (2008, room_index={room_index}); \
                           sending 3008 (result=1 + 71 B room block)"
@@ -770,23 +859,26 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                     *packet.payload.get(2).unwrap_or(&0),
                     *packet.payload.get(3).unwrap_or(&0),
                 ]);
+                // All tab (filter 0): 10 global slots per page with indices
+                // page*10..page*10+9, including empty slots. W.R tab (filter 1):
+                // only waiting non-full rooms, packed from row 0 with no gaps
+                // (each row keeps its real store index); unused/out-of-range
+                // rows are all-zero empty slots.
+                let (body, visible) = if filter == 1 {
+                    let waiting = rooms.lock().unwrap().waiting_rooms();
+                    let start = page as usize * WAITING_ROOM_ROWS_PER_PAGE as usize;
+                    let visible = waiting.len().saturating_sub(start).min(10);
+                    (payload::waiting_room_filtered_page(page, &waiting), visible)
+                } else {
+                    let rows = rooms.lock().unwrap().page(page);
+                    let visible = rows.iter().filter(|row| row.is_some()).count();
+                    (payload::waiting_room_page(page, &rows), visible)
+                };
                 log::log(&format!(
                     "[GAME] >> room-list request (filter={filter}, page={page}); \
-                          sending 1006 (waiting-room list)"
+                          sending 1006 (waiting-room list, {visible} room(s))"
                 ));
-
-                // Page 0 carries the demo rooms; later pages stay blank. The
-                // client blanks kind-0 rows itself on the W.R. tab (filter 1).
-                let rows = if page == 0 {
-                    demo_waiting_rooms()
-                } else {
-                    Vec::new()
-                };
-                send(
-                    stream,
-                    OP_WAITING_ROOM_LIST,
-                    &payload::waiting_room_page(&rows),
-                )?;
+                send(stream, OP_WAITING_ROOM_LIST, &body)?;
             }
             OP_ROOM_CONTENT_REQ => {
                 // Client entered the room page and asks for room content;
@@ -1042,7 +1134,36 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let listener = net::bind_listener(args.port, "GAME");
     let common = Arc::new(args.common);
+    let rooms = Arc::new(Mutex::new(WaitingRoomStore::new()));
     let handler: net::listener::ConnectionHandler =
-        Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&common)));
+        Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&common), Arc::clone(&rooms)));
     net::listener::accept_loop(listener, "GAME", handler)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(status: u16, players: u16, players_max: u16) -> payload::WaitingRoomRow {
+        payload::WaitingRoomRow {
+            status,
+            name: "Room".to_string(),
+            players,
+            players_max,
+            rank_min: 0,
+            rank_max: 0,
+            has_password: false,
+            mode: 0,
+            is_random_team: false,
+        }
+    }
+
+    #[test]
+    fn wr_tab_lists_only_waiting_non_full_rooms() {
+        assert!(listed_on_wr_tab(&row(1, 3, 12)));
+        assert!(!listed_on_wr_tab(&row(0, 0, 12))); // empty
+        assert!(!listed_on_wr_tab(&row(1, 0, 12))); // empty player count
+        assert!(!listed_on_wr_tab(&row(1, 12, 12))); // full
+        assert!(!listed_on_wr_tab(&row(2, 3, 12))); // playing
+    }
 }
