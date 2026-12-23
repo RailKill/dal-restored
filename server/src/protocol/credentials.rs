@@ -81,6 +81,91 @@ pub fn decode(payload: &[u8]) -> Option<Credentials> {
     })
 }
 
+/// Raw 2009 key-exchange fields: username (NUL-trimmed) and the raw 21-byte
+/// password region. The patched client writes its 16-byte session token into
+/// the first 16 bytes of that region; unpatched clients leave it zeroed.
+pub struct KeyExchange {
+    pub user: String,
+    pub challenge: [u8; 4],
+    pub token: [u8; 16],
+    pub token_present: bool,
+}
+
+pub fn decode_key_exchange(payload: &[u8]) -> Option<KeyExchange> {
+    // Real 2009 payload layout: [u16 flag=1][0x60 encoded credential block]
+    // followed by 36 extra bytes (total 0x86 = 134 B). Accept a bare
+    // 0x60-byte block too for tests/tools.
+    let block = if payload.len() >= 2 + CREDENTIAL_LEN {
+        &payload[2..2 + CREDENTIAL_LEN]
+    } else if payload.len() >= CREDENTIAL_LEN {
+        &payload[..CREDENTIAL_LEN]
+    } else {
+        return None;
+    };
+    let pre = unscramble(block);
+    let challenge: [u8; 4] = pre[0x48..0x4C].try_into().ok()?;
+    let mut user = Vec::with_capacity(USER_LEN);
+    for i in 0..USER_LEN {
+        user.push(nibble_swap(pre[i]) ^ challenge[i % 4]);
+    }
+    let user = String::from_utf8_lossy(&trim_at_nul(&user)).into_owned();
+    let mut pass_raw = [0u8; PASS_LEN];
+    for (j, byte) in pass_raw.iter_mut().enumerate() {
+        *byte = nibble_swap(pre[USER_LEN + j]) ^ challenge[j % 4];
+    }
+    let mut token = [0u8; 16];
+    token.copy_from_slice(&pass_raw[..16]);
+    let token_present = pass_raw.iter().any(|&b| b != 0);
+    Some(KeyExchange {
+        user,
+        challenge,
+        token,
+        token_present,
+    })
+}
+
+/// Encode a 2000-style credential payload (used by tests and local smoke tools).
+pub fn encode_credentials(
+    user: &[u8],
+    pass: &[u8],
+    challenge: &[u8; 4],
+    random: &[u8; 4],
+) -> Vec<u8> {
+    let mut out = [0u8; CREDENTIAL_LEN];
+    for i in 0..USER_LEN {
+        out[i] = nibble_swap(user.get(i).copied().unwrap_or(0) ^ challenge[i % 4]);
+    }
+    for i in 0..PASS_LEN {
+        out[USER_LEN + i] =
+            nibble_swap(pass.get(i).copied().unwrap_or(0) ^ challenge[i % 4]);
+    }
+    out[0x48..0x4C].copy_from_slice(challenge);
+    out[0x4C..0x50].copy_from_slice(random);
+    let mut sent = vec![0u8; CREDENTIAL_LEN];
+    for i in 0..CREDENTIAL_LEN {
+        sent[SCRAMBLE_TABLE[i] as usize] = out[i];
+    }
+    sent
+}
+
+/// Encode a 2009 key-exchange payload carrying `token` in the previously
+/// zeroed password region (the patched client does exactly this).
+pub fn encode_key_exchange(
+    user: &[u8],
+    token: &[u8; 16],
+    challenge: &[u8; 4],
+    random: &[u8; 4],
+) -> Vec<u8> {
+    let mut pass = [0u8; PASS_LEN];
+    pass[..16].copy_from_slice(token);
+    let block = encode_credentials(user, &pass, challenge, random);
+    let mut payload = Vec::with_capacity(0x86);
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&block);
+    payload.resize(0x86, 0);
+    payload
+}
+
 /// Drop everything from the first NUL byte onwards.
 fn trim_at_nul(bytes: &[u8]) -> Vec<u8> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());

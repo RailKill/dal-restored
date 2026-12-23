@@ -24,6 +24,9 @@ pub const OP_ROOM_ROW_TABLE: u16 = 3025; // 0xBD1
 pub const OP_CHAR_LIST_REQ: u16 = 2002; // 0x7D2
 /// Client -> server: create a character.
 pub const OP_CHAR_CREATE: u16 = 2003; // 0x7D3
+/// Client -> server: delete a character (same 70 B layout as 2003: account
+/// name at +0x00, character name at +0x33).
+pub const OP_CHAR_DELETE: u16 = 2004; // 0x7D4
 /// Server -> client: character-list reply.
 pub const OP_CHAR_LIST: u16 = 3002; // 0xBBA
 /// Client -> server: LOBBY join request (70-byte packet).
@@ -141,11 +144,20 @@ pub const OP_GAME_EXIT_RES: u16 = 3008; // 0xBC0
 /// LE]`; the team word is the sender's own team byte, the hash is 1 for
 /// Random or the hero-list entry value (+0x40).
 pub const OP_HERO_SELECT_REQ: u16 = 2016; // 0x7E0
+/// Client -> game server: room time-limit selection from the room settings
+/// dropdown. Payload: `[u16 time_limit_index LE]` (2 B). Answer with `3017`
+/// `[result u8][reason u8][index u16 LE]` and refreshed `1007`/`1008`.
+pub const OP_TIME_LIMIT_REQ: u16 = 2017; // 0x7E1
 /// Server -> client: hero-selection response answering 2016. Registered size
 /// 2 (`FUN_00525AC0(0xBC8, 0, 2)`). Receive handler (FUN_0043C770 case
 /// 0xBC8): `payload[0] == 1` sets the confirm flag (screen+0x9A0 = 1) and
 /// records the Random marker; anything else is an error popup.
 pub const OP_HERO_SELECT_RES: u16 = 3016; // 0xBC8
+/// Server -> client: time-limit selection ack answering 2017 (registered
+/// size 4, same shape as 3011): `[result u8][reason u8][index u16 LE]`.
+/// Handler `FUN_0040CE70` case `0xBC9`: `result == 1` copies `payload+2`
+/// word into `app+0x7511` (1007 header `+0x3A` time_limit_index).
+pub const OP_TIME_LIMIT_RES: u16 = 3017; // 0xBC9
 /// Server -> client: hero-state broadcast (1019), 60 B: 12 x u32 LE hero
 /// hashes (0 = empty slot, 1 = Random, >= 2 = hero-list id) followed by 12
 /// per-slot state bytes. Handler (FUN_0043C770 case 0x3FB, gated on
@@ -179,6 +191,9 @@ pub const OP_HERO_CANCEL_REQ: u16 = 2041; // 0x7F9
 pub const OP_HERO_CANCEL_RES: u16 = 3041; // 0xBE1
 /// Server -> client: create-character result; `payload[0] == 1` -> re-request.
 pub const OP_CHAR_CREATE_RES: u16 = 3003; // 0xBBB
+/// Server -> client: delete-character result; `payload[0] == 1` -> re-request
+/// the character list; failure carries the reason in `payload[1]`.
+pub const OP_CHAR_DELETE_RES: u16 = 3004; // 0xBBC
 /// Server -> client: channel list (10 x 57 bytes).
 pub const OP_CHANNEL_LIST: u16 = 1004; // 0x3EC
 

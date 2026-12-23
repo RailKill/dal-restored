@@ -3,13 +3,24 @@ name = "dal-servers"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Mock servers for Darkness and Light launcher and client."
+description = "Servers for Darkness and Light launcher and client."
 publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 md-5 = "0.11"
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+postgres = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+crossterm = "0.29"
+ctrlc = "3"
 
 [profile.release]
 lto = true

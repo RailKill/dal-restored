@@ -19,18 +19,18 @@ pub fn bind_listener(port: u16, name: &str) -> TcpListener {
     let listener = match TcpListener::bind(&addr) {
         Ok(listener) => listener,
         Err(err) => {
-            log::log(&format!("[INIT] !! cannot bind {name} port {port}: {err}"));
+            log::log(&format!("[init] !! cannot bind {name} port {port}: {err}"));
             log::log(&format!(
-                "[INIT]    Something else is already using port {port} \
+                "[init]    Something else is already using port {port} \
                  (another mock instance? a leftover test server?)."
             ));
-            log::log("[INIT]    Find and kill it:");
-            log::log("[INIT]      WSL/Linux : ss -lptn 'sport = :<port>'");
-            log::log("[INIT]      Windows   : netstat -ano | findstr :<port>");
+            log::log("[init]    Find and kill it:");
+            log::log("[init]      WSL/Linux : ss -lptn 'sport = :<port>'");
+            log::log("[init]      Windows   : netstat -ano | findstr :<port>");
             std::process::exit(1);
         }
     };
-    log::log(&format!("[INIT] {name} listening on {addr}"));
+    log::log(&format!("[init] {name} listening on {addr}"));
     listener
 }
 

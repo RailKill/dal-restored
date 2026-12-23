@@ -1,68 +1,140 @@
 //! Shared, developer-tunable server settings.
-//!
-//! Every value here has a sensible default (the same test values the Python
-//! mocks used) but can be overridden per-run with CLI flags, so payload
-//! contents are never baked into the binary.
 
-use clap::Parser;
+use clap::{ArgAction, Parser};
 
-use crate::protocol::payload;
 
-/// Default IP advertised to the client for the account/game servers.
+/// Default IP advertised to the client for the world/game servers.
 pub const DEFAULT_IP: &str = "127.0.0.1";
-/// Default channels shown on the "Select a Channel" screen.
-pub const DEFAULT_CHANNELS: [&str; 3] = ["Channel 1", "Channel 2", "Channel 3"];
-/// Default current player counts per channel row (1004 row +0x33 u16).
-pub const DEFAULT_CHANNEL_LOADS: [u16; 3] = [2, 10, 24];
-/// Default channel capacities per row (1004 row +0x35 u16).
-pub const DEFAULT_CHANNEL_CAPACITIES: [u16; 3] = [10, 20, 30];
-/// Player's guild name (announced in the 3005 / 3028 / 1014 payloads and
-/// the 1007 roster records).
-pub const DEFAULT_GUILD: &str = payload::DEFAULT_GUILD_NAME;
-/// Distinct game-server IPs advertised per channel row (default).
-pub const DEFAULT_CHANNEL_IPS: [&str; 3] = ["127.0.0.1", "127.0.0.2", "123456"];
-/// Default seeded character name.
-pub const DEFAULT_CHARACTER: &str = "test";
+/// Default channels shown on the "Select a Channel" screen. One channel maps
+/// to the one locally configured game server (each channel row is a separate
+/// game-server endpoint on port 10003).
+pub const DEFAULT_CHANNELS: [&str; 1] = ["Channel 1"];
+/// Default current player counts per channel row (kept for static fallbacks).
+pub const DEFAULT_CHANNEL_LOADS: [u16; 1] = [0];
+/// Default channel capacities per row.
+pub const DEFAULT_CHANNEL_CAPACITIES: [u16; 1] = [100];
+/// Default guild name for characters (empty = no guild).
+pub const DEFAULT_GUILD: &str = "";
+/// Game-server IP advertised per channel row (client always dials port 10003).
+pub const DEFAULT_CHANNEL_IPS: [&str; 1] = ["127.0.0.1"];
+/// Default character name fallback when a client does not provide one.
+pub const DEFAULT_CHARACTER: &str = "Guest";
+/// Default SQLite database file shared by all services on one machine.
+pub const DEFAULT_SQLITE_PATH: &str = "dal.sqlite";
+
+/// Parse `1/0`, `true/false`, `yes/no`, `on/off`.
+pub fn parse_bool_flag(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "expected 1/0 or true/false, got {other:?}"
+        )),
+    }
+}
+
+/// Storage / persistence options shared by login, world and game servers.
+#[derive(Parser, Debug, Clone)]
+pub struct StorageArgs {
+    /// PERSIST mode: 1/true persists to the database, 0/false uses an
+    /// ephemeral in-memory store (PERSIST=0 accepts any username/password).
+    #[arg(
+        long,
+        env = "PERSIST",
+        default_value = "true",
+        value_parser = parse_bool_flag,
+        action = ArgAction::Set
+    )]
+    pub persist: bool,
+
+    /// Database URL: SQLite path (or sqlite://path) or postgres://...
+    /// Defaults to `dal.sqlite` when PERSIST=1.
+    #[arg(long, env = "DB_URL")]
+    pub db_url: Option<String>,
+}
+
+impl Default for StorageArgs {
+    fn default() -> Self {
+        Self {
+            persist: true,
+            db_url: None,
+        }
+    }
+}
+
+/// Admin control-protocol options.
+#[derive(Parser, Debug, Clone)]
+pub struct AdminArgs {
+    /// Admin protocol port on 127.0.0.1 (unset = service default, 0 = disabled).
+    #[arg(long, env = "ADMIN_PORT")]
+    pub admin_port: Option<u16>,
+
+    /// Admin bind address (keep 127.0.0.1 unless you know what you are doing).
+    #[arg(long, env = "ADMIN_BIND", default_value = "127.0.0.1")]
+    pub admin_bind: String,
+
+    /// Optional shared token required in admin requests.
+    #[arg(long, env = "ADMIN_TOKEN")]
+    pub admin_token: Option<String>,
+}
+
+impl Default for AdminArgs {
+    fn default() -> Self {
+        Self {
+            admin_port: None,
+            admin_bind: "127.0.0.1".to_string(),
+            admin_token: None,
+        }
+    }
+}
+
+impl AdminArgs {
+    pub fn port_or(&self, default_port: u16) -> u16 {
+        self.admin_port.unwrap_or(default_port)
+    }
+}
 
 /// Flags shared by every server binary; flatten into a server's `Args`.
 #[derive(Parser, Debug, Clone)]
 pub struct CommonArgs {
-    /// IP advertised for the account/game servers (1003 / 1004 payloads).
+    /// IP advertised for the world/game servers (1003 / 1004 payloads).
     #[arg(long, default_value = DEFAULT_IP)]
     pub ip: String,
 
     /// Channel names for the 1004 payload (comma-separated, max 10).
-    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNELS.iter().map(|s| s.to_string()))]
+    #[arg(long, value_delimiter=',', default_values_t = DEFAULT_CHANNELS.iter().map(|s| s.to_string()))]
     pub channels: Vec<String>,
 
-    /// Player guild name announced in 3005 / 3028 / 1014 payloads.
+    /// Default guild name (empty = no guild).
     #[arg(long, default_value = DEFAULT_GUILD)]
     pub room: String,
 
     /// Game-server IP per channel row (parallel to --channels; Join dials
-    /// these on port 10003). Distinct defaults so row selection is testable.
-    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNEL_IPS.iter().map(|s| s.to_string()))]
+    /// these on port 10003).
+    #[arg(long, value_delimiter=',', default_values_t = DEFAULT_CHANNEL_IPS.iter().map(|s| s.to_string()))]
     pub channel_ips: Vec<String>,
 
     /// Current player load per channel row (1004 row +0x33 u16, parallel to
-    /// --channels).
-    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNEL_LOADS)]
+    /// --channels). Used when live load reporting is unavailable.
+    #[arg(long, value_delimiter=',', default_values_t = DEFAULT_CHANNEL_LOADS)]
     pub channel_loads: Vec<u16>,
 
     /// Capacity per channel row (1004 row +0x35 u16, parallel to --channels).
-    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_CHANNEL_CAPACITIES)]
+    #[arg(long, value_delimiter=',', default_values_t = DEFAULT_CHANNEL_CAPACITIES)]
     pub channel_capacities: Vec<u16>,
 
-    /// Character name seeded into the room block and result data.
+    /// Fallback character name when the client does not provide one.
     #[arg(long, default_value = DEFAULT_CHARACTER)]
     pub character: String,
 
-    /// Room map ID: written at 1007 roster-header +0x35..+0x37
-    /// and echoed as the u16 map_id in the 3010/3011 acks. Bridgehead = 2;
-    /// must be nonzero (and a real client map) for the 3010 handler to
-    /// proceed to hero selection.
-    #[arg(long, default_value_t = payload::DEFAULT_MAP_ID)]
+    /// Room map ID fallback. 0 = Random Map (default for new PVP rooms;
+    /// resolved to a concrete map at game start). First Blood = 1, Bridgehead = 2.
+    #[arg(long, default_value_t = 0)]
     pub map_id: u16,
+
+    /// Log protocol payload hexdumps on every packet (noisy; off by default).
+    #[arg(long, env = "DAL_DEBUG_PROTOCOL", default_value_t = false)]
+    pub debug_protocol: bool,
 }
 
 impl Default for CommonArgs {
@@ -75,7 +147,8 @@ impl Default for CommonArgs {
             channel_loads: DEFAULT_CHANNEL_LOADS.to_vec(),
             channel_capacities: DEFAULT_CHANNEL_CAPACITIES.to_vec(),
             character: DEFAULT_CHARACTER.into(),
-            map_id: payload::DEFAULT_MAP_ID,
+            map_id: 0,
+            debug_protocol: false,
         }
     }
 }

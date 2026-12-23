@@ -6,13 +6,13 @@
 /// Maximum channels the client renders (names are capped at 32 chars each).
 pub const MAX_CHANNELS: usize = 10;
 
-/// Default guild name for test characters (matches config's `--room` default).
-pub const DEFAULT_GUILD_NAME: &str = "Test Guild";
+/// Default guild name for characters without a guild.
+pub const DEFAULT_GUILD_NAME: &str = "";
 
-/// Dummy CRA balance written to the 3005 room block (u64 LE at `+0x47`).
-pub const DEFAULT_CRA: u64 = 123_456;
-/// Dummy Cash balance written to the 3005 room block (u32 LE at `+0x4f`).
-pub const DEFAULT_CASH: u32 = 5_000;
+/// Default CRA balance written to the 3005 room block (u64 LE at `+0x47`).
+pub const DEFAULT_CRA: u64 = 30_000;
+/// Default Cash balance written to the 3005 room block (u32 LE at `+0x4f`).
+pub const DEFAULT_CASH: u32 = 0;
 
 /// `app+0x709a` guild membership status: 0 = no guild (MyInfo shows "-"),
 /// 2 = in guild (MyInfo shows the guild name from `app+0x7042`; guild chat
@@ -149,6 +149,12 @@ pub struct Character {
     /// `+0x2B`: dishonor points (`sprintf "%d"`; `value / 0x1E` clamped to
     /// 6 indexes the tier-name table `app+0x7C0C`, colors `app+0x7BEC`).
     pub dishonor_point: u16,
+    /// 64-bit CRA balance written at 3005 block `+0x47`.
+    pub cra: u64,
+    /// Cash balance written at 3005 block `+0x4f`.
+    pub cash: u32,
+    /// Card-inventory page count written at 3005 block `+0x53`.
+    pub card_pages: u16,
 }
 
 impl Character {
@@ -156,13 +162,15 @@ impl Character {
         Self {
             name: name.into(),
             guild_name: DEFAULT_GUILD_NAME.to_string(),
-            class: 2,
-            // Distinct test values so every char_record field is visible.
-            rank_point: 10,
-            win: 20,
-            loss: 30,
-            dishonor_time: 40,
-            dishonor_point: 50,
+            class: 1,
+            rank_point: 0,
+            win: 0,
+            loss: 0,
+            dishonor_time: 0,
+            dishonor_point: 0,
+            cra: DEFAULT_CRA,
+            cash: DEFAULT_CASH,
+            card_pages: 0,
         }
     }
 }
@@ -233,11 +241,15 @@ fn fill_room_block(block: &mut [u8], guild_name: &str, character: &Character) {
 /// Seira and Arca & Urmi no longer need cards because DAL.run is patched to
 /// treat every hero as default-owned; the hero-card payload layout remains
 /// documented in `hero_card_entry` / `HERO_IDS` and `GAME.md`.
-fn fill_player_info_tail(block: &mut [u8]) {
-    block[0x47..0x4F].copy_from_slice(&DEFAULT_CRA.to_le_bytes());
-    block[0x4F..0x53].copy_from_slice(&DEFAULT_CASH.to_le_bytes());
-    block[0x53..0x55].copy_from_slice(&0u16.to_le_bytes());
-    block[0x5A] = GUILD_STATUS_IN_GUILD;
+fn fill_player_info_tail(block: &mut [u8], guild_name: &str, character: &Character) {
+    block[0x47..0x4F].copy_from_slice(&character.cra.to_le_bytes());
+    block[0x4F..0x53].copy_from_slice(&character.cash.to_le_bytes());
+    block[0x53..0x55].copy_from_slice(&character.card_pages.to_le_bytes());
+    block[0x5A] = if guild_name.is_empty() {
+        0
+    } else {
+        GUILD_STATUS_IN_GUILD
+    };
 }
 
 /// First 71 bytes of the 451-byte room/session block (`app+0x7040` region
@@ -270,7 +282,7 @@ pub fn game_exit_ack(guild_name: &str, character: &Character) -> Vec<u8> {
 pub fn player_info(guild_name: &str, character: &Character) -> Vec<u8> {
     let mut block = vec![0u8; 451];
     fill_room_block(&mut block, guild_name, character);
-    fill_player_info_tail(&mut block);
+    fill_player_info_tail(&mut block, guild_name, character);
     let mut payload = vec![0x01, 0x00];
     payload.extend(block);
     payload
@@ -804,6 +816,11 @@ pub fn map_ack(map_id: u16) -> [u8; 4] {
     [1, 0, (map_id & 0xff) as u8, (map_id >> 8) as u8]
 }
 
+/// Opcode-3017 (0xBC9) time-limit selection ack (same shape as [`map_ack`]).
+pub fn time_limit_ack(index: u16) -> [u8; 4] {
+    [1, 0, (index & 0xff) as u8, (index >> 8) as u8]
+}
+
 /// Opcode-3016 (0xBC8) ack payload -- 2 bytes (registered size of 3016):
 /// `[result u8 = 1][reason u8 = 0]`.
 ///
@@ -1034,7 +1051,15 @@ pub fn channel_list(
 /// that window at offset 0x23, so the game-server IP string lives there and
 /// the connection manager dials it on port 10001.
 pub fn game_redirect(ip: &str) -> Vec<u8> {
+    game_redirect_with_token(ip, &[0u8; 16])
+}
+
+/// Opcode-1003 payload carrying the login session token in the previously
+/// unused prefix (`+0x00..+0x0F`); the client stores all 51 bytes at
+/// `app+0x74A4` and the patched 2009 sender echoes the token back.
+pub fn game_redirect_with_token(ip: &str, token: &[u8; 16]) -> Vec<u8> {
     let mut payload = vec![0u8; 51];
+    payload[0..16].copy_from_slice(token);
     write_ansi(&mut payload, 0x23, ip, 15);
     payload
 }
@@ -1047,7 +1072,29 @@ pub fn cursor_refresh() -> Vec<u8> {
     vec![0u8; 4]
 }
 
-/// Longest printable-ASCII run in `payload`, used to name a created character.
+/// NUL-terminated ANSI field at `offset` (max `max` bytes).
+pub fn ansi_field(payload: &[u8], offset: usize, max: usize) -> String {
+    let rest = payload.get(offset..).unwrap_or(&[]);
+    let end = rest
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(rest.len())
+        .min(max);
+    String::from_utf8_lossy(&rest[..end]).into_owned()
+}
+
+/// Character name from the 70-byte 2003/2004/2005 layout: account name at
+/// `+0x00`, character name at `+0x33`.
+pub fn extract_character_name(payload: &[u8]) -> String {
+    let name = ansi_field(payload, 0x33, 28).trim().to_string();
+    if name.is_empty() {
+        extract_name(payload)
+    } else {
+        name
+    }
+}
+
+/// Original mock heuristic: longest printable-ASCII run in `payload`.
 pub fn extract_name(payload: &[u8]) -> String {
     let mut best: Vec<u8> = Vec::new();
     let mut run: Vec<u8> = Vec::new();
@@ -1091,12 +1138,12 @@ mod tests {
         assert_eq!(&payload[4..9], b"Lobby");
         assert_eq!(&payload[0x15..0x19], b"test");
         // Character block mirrors the 3002 char_record field order.
-        assert_eq!(&payload[2 + 0x30..2 + 0x34], &2u32.to_le_bytes()); // class
-        assert_eq!(&payload[2 + 0x34..2 + 0x38], &10u32.to_le_bytes()); // rank_point
-        assert_eq!(&payload[2 + 0x38..2 + 0x3A], &20u16.to_le_bytes()); // win
-        assert_eq!(&payload[2 + 0x3A..2 + 0x3C], &30u16.to_le_bytes()); // loss
-        assert_eq!(&payload[2 + 0x3C..2 + 0x3E], &40u16.to_le_bytes()); // dishonor_time
-        assert_eq!(&payload[2 + 0x3E..2 + 0x40], &50u16.to_le_bytes()); // dishonor_point
+        assert_eq!(&payload[2 + 0x30..2 + 0x34], &1u32.to_le_bytes()); // class
+        assert_eq!(&payload[2 + 0x34..2 + 0x38], &0u32.to_le_bytes()); // rank_point
+        assert_eq!(&payload[2 + 0x38..2 + 0x3A], &0u16.to_le_bytes()); // win
+        assert_eq!(&payload[2 + 0x3A..2 + 0x3C], &0u16.to_le_bytes()); // loss
+        assert_eq!(&payload[2 + 0x3C..2 + 0x3E], &0u16.to_le_bytes()); // dishonor_time
+        assert_eq!(&payload[2 + 0x3E..2 + 0x40], &0u16.to_le_bytes()); // dishonor_point
     }
 
     #[test]
@@ -1242,9 +1289,9 @@ mod tests {
         assert_eq!(&payload[0..2], &[1, 0]);
         assert_eq!(&payload[4..15], b"Some Guild\0");
         assert_eq!(&payload[0x15..0x19], b"test");
-        assert_eq!(&payload[2 + 0x30..2 + 0x34], &2u32.to_le_bytes());
-        assert_eq!(&payload[2 + 0x34..2 + 0x38], &10u32.to_le_bytes());
-        assert_eq!(&payload[2 + 0x3E..2 + 0x40], &50u16.to_le_bytes());
+        assert_eq!(&payload[2 + 0x30..2 + 0x34], &1u32.to_le_bytes());
+        assert_eq!(&payload[2 + 0x34..2 + 0x38], &0u32.to_le_bytes());
+        assert_eq!(&payload[2 + 0x3E..2 + 0x40], &0u16.to_le_bytes());
         assert_eq!(room_block_71("Some Guild", &c), payload[2..]);
     }
 
@@ -1256,9 +1303,9 @@ mod tests {
         assert_eq!(&payload[0..2], &[0, 0]);
         assert_eq!(&payload[4..15], b"Some Guild\0");
         assert_eq!(&payload[0x15..0x19], b"test");
-        assert_eq!(&payload[2 + 0x30..2 + 0x34], &2u32.to_le_bytes()); // class
-        assert_eq!(&payload[2 + 0x34..2 + 0x38], &10u32.to_le_bytes()); // rank_point
-        assert_eq!(&payload[2 + 0x3E..2 + 0x40], &50u16.to_le_bytes()); // dishonor_point
+        assert_eq!(&payload[2 + 0x30..2 + 0x34], &1u32.to_le_bytes()); // class
+        assert_eq!(&payload[2 + 0x34..2 + 0x38], &0u32.to_le_bytes()); // rank_point
+        assert_eq!(&payload[2 + 0x3E..2 + 0x40], &0u16.to_le_bytes()); // dishonor_point
         assert_eq!(&payload[273..277], &1u32.to_le_bytes());
     }
 
@@ -1276,14 +1323,14 @@ mod tests {
         let payload = char_list(&[Character::new("test")]);
         assert_eq!(payload.len(), 1 + 0x14 + 3 * 0x47);
         assert_eq!(&payload[0x15..0x19], b"test");
-        assert_eq!(&payload[0x15 + 0x1D..0x15 + 0x21], &2u32.to_le_bytes());
-        assert_eq!(&payload[0x15 + 0x21..0x15 + 0x25], &10u32.to_le_bytes());
-        assert_eq!(&payload[0x15 + 0x25..0x15 + 0x27], &20u16.to_le_bytes());
-        assert_eq!(&payload[0x15 + 0x27..0x15 + 0x29], &30u16.to_le_bytes());
-        assert_eq!(&payload[0x15 + 0x29..0x15 + 0x2B], &40u16.to_le_bytes());
-        assert_eq!(&payload[0x15 + 0x2B..0x15 + 0x2D], &50u16.to_le_bytes());
-        // Guild name at +0x36, NUL-terminated within the 16-byte buffer.
-        assert_eq!(&payload[0x15 + 0x36..0x15 + 0x3A], b"Test");
+        assert_eq!(&payload[0x15 + 0x1D..0x15 + 0x21], &1u32.to_le_bytes());
+        assert_eq!(&payload[0x15 + 0x21..0x15 + 0x25], &0u32.to_le_bytes());
+        assert_eq!(&payload[0x15 + 0x25..0x15 + 0x27], &0u16.to_le_bytes());
+        assert_eq!(&payload[0x15 + 0x27..0x15 + 0x29], &0u16.to_le_bytes());
+        assert_eq!(&payload[0x15 + 0x29..0x15 + 0x2B], &0u16.to_le_bytes());
+        assert_eq!(&payload[0x15 + 0x2B..0x15 + 0x2D], &0u16.to_le_bytes());
+        // No guild by default (+0x36 is zero).
+        assert_eq!(payload[0x15 + 0x36], 0);
         assert_eq!(payload[0x15 + 0x40], 0);
         assert_eq!(payload[0x15 + 0x46], 0);
     }
@@ -1368,7 +1415,7 @@ mod tests {
         );
         assert_eq!(
             &block[ROSTER_RECORD_OFFSET + 0x30..ROSTER_RECORD_OFFSET + 0x34],
-            &2u32.to_le_bytes()
+            &1u32.to_le_bytes()
         );
         // Each row's guild sits at +0x7B + k*0x47, lined up with its own
         // nickname at +0x8C + k*0x47: record 1 is P00 / Guild00.

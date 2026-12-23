@@ -1,16 +1,23 @@
 //! LOGIN server (port 10000).
 //!
-//! Flow (see `GAME.md`): the server speaks first with the 1002 challenge, the
-//! client answers with the obfuscated 2000 credentials, and we reply 3000
-//! (success) followed by 1003 (game-server redirect) so the client dials
-//! port 10001.
+//! Flow: server sends 1002 challenge, client answers 2000 with obfuscated
+//! username/password. In PERSIST mode the account is verified against its
+//! Argon2id hash; PERSIST=0 accepts any credentials and creates an ephemeral
+//! guest account + starter character. On success we issue a 128-bit session
+//! token (stored hashed), send 3000 success and 1003 carrying the token in its
+//! unused prefix plus the world server IP at +0x23.
 
 use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 
 use clap::Parser;
+use serde_json::{json, Value};
 
-use crate::config::CommonArgs;
+use crate::admin::{self, AdminHandler};
+use crate::auth;
+use crate::config::{AdminArgs, CommonArgs, StorageArgs, DEFAULT_SQLITE_PATH};
+use crate::domain::now_unix;
 use crate::log;
 use crate::net;
 use crate::protocol::credentials;
@@ -20,33 +27,34 @@ use crate::protocol::{
     OP_LOGIN_RESULT,
 };
 use crate::random;
+use crate::storage::{open_storage, Storage};
 use crate::util::{addr_string, hex};
 
 /// Port the client dials for `LOGIN_SERVER`.
 pub const DEFAULT_PORT: u16 = 10000;
-/// Credentials that count as a valid login (mock only -- no database).
-pub const VALID_USER: &[u8] = b"localhost";
-pub const VALID_PASS: &[u8] = b"1234";
+/// Default admin port for the login service.
+pub const DEFAULT_ADMIN_PORT: u16 = 11000;
 
 /// CLI for `login_server`.
 #[derive(Parser, Debug)]
-#[command(name = "login_server", about = "Mock DAL login server")]
+#[command(name = "login_server", about = "DAL login server")]
 pub struct Args {
     /// TCP port to listen on.
     #[arg(default_value_t = DEFAULT_PORT)]
     pub port: u16,
 
-    /// Reject anything other than the hardcoded credentials (`STRICT=1` works too).
-    #[arg(long, env = "STRICT")]
-    pub strict: bool,
+    /// PERSIST mode (1/true default): verify accounts in the database.
+    /// PERSIST=0 accepts any username/password (ephemeral guest mode).
+    #[command(flatten)]
+    pub storage: StorageArgs,
 
     #[command(flatten)]
     pub common: CommonArgs,
+
+    #[command(flatten)]
+    pub admin: AdminArgs,
 }
 
-/// Opcode-1002 challenge payload: 16 bytes, first dword = the 4-byte
-/// challenge the client XORs the credentials with (same shape the Python
-/// mock sent: `challenge + b"\x00" * 12`).
 fn challenge_payload(challenge: &[u8; 4]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(16);
     payload.extend_from_slice(challenge);
@@ -54,148 +62,299 @@ fn challenge_payload(challenge: &[u8; 4]) -> Vec<u8> {
     payload
 }
 
-fn handle(stream: TcpStream, addr: SocketAddr, strict: bool, ip: String) {
-    let mut stream = stream;
-    log::log(&format!("[LOGIN] connection from {}", addr_string(addr)));
+struct LoginState {
+    storage: Arc<dyn Storage>,
+    persist: bool,
+    ip: String,
+    debug_protocol: bool,
+}
 
-    if let Err(err) = run_session(&mut stream, strict, &ip) {
-        log::log(&format!("[LOGIN] connection error: {err}"));
+fn handle(stream: TcpStream, addr: SocketAddr, state: Arc<LoginState>) {
+    log::set_thread_service("login");
+    let mut stream = stream;
+    log::log(&format!("[login] connection from {}", addr_string(addr)));
+    if let Err(err) = run_session(&mut stream, &state) {
+        log::log(&format!("[login] connection error: {err}"));
     }
     log::log(&format!(
-        "[LOGIN] connection from {} closed",
+        "[login] connection from {} closed",
         addr_string(addr)
     ));
 }
 
-fn run_session(stream: &mut TcpStream, strict: bool, ip: &str) -> io::Result<()> {
-    // Step 1: server speaks first -- send the challenge. The client uses the
-    // first dword as the XOR key for the credentials.
+fn run_session(stream: &mut TcpStream, state: &LoginState) -> io::Result<()> {
     let challenge = random::challenge();
     log::log(&format!(
-        "[LOGIN] generated challenge = {}",
+        "[login] generated challenge = {}",
         hex(&challenge)
     ));
     net::write_packet(stream, OP_CHALLENGE, &challenge_payload(&challenge))?;
 
-    // Step 2: read packets until the credentials arrive.
     let mut sent_result = false;
     while let Some(packet) = net::read_packet(stream)? {
         log::log(&format!(
-            "[LOGIN] <-- RECV opcode={} (0x{:X}) len={}",
+            "[login] <-- RECV opcode={} (0x{:X}) len={}",
             packet.opcode,
             packet.opcode,
             packet.payload.len()
         ));
-        log::log_hexdump(&packet.payload);
+        log::log_hexdump_if(state.debug_protocol, &packet.payload);
 
         if packet.opcode == OP_CREDENTIALS && !sent_result {
             sent_result = true;
-            handle_credentials(stream, &packet.payload, strict, ip)?;
+            handle_credentials(stream, &packet.payload, &challenge, state)?;
         } else if packet.opcode == OP_KEY_EXCHANGE {
-            log::log(
-                "[LOGIN]     (opcode 2009 seen on LOGIN conn; the game \
-                      key-exchange normally happens on 10001)",
-            );
+            log::log("[login]     (opcode 2009 seen on LOGIN conn)");
         } else if packet.opcode == OP_ENTER_LOBBY_RES {
-            log::log("[LOGIN]     (opcode 3009 seen)");
+            log::log("[login]     (opcode 3009 seen)");
         } else {
-            log::log(&format!("[LOGIN]     (unhandled opcode {})", packet.opcode));
+            log::log(&format!("[login]     (unhandled opcode {})", packet.opcode));
         }
     }
-    log::log("[LOGIN] connection closed by client");
+    log::log("[login] connection closed by client");
     Ok(())
+}
+
+fn guest_character_name(username: &str) -> String {
+    let mut name: String = username.chars().take(28).collect();
+    if name.is_empty() {
+        name = "Guest".to_string();
+    }
+    name
 }
 
 fn handle_credentials(
     stream: &mut TcpStream,
     payload: &[u8],
-    strict: bool,
-    ip: &str,
+    expected_challenge: &[u8; 4],
+    state: &LoginState,
 ) -> io::Result<()> {
     let Some(decoded) = credentials::decode(payload) else {
-        log::log("[LOGIN] !! opcode 2000 payload too short, cannot decode");
+        log::log("[login] !! opcode 2000 payload too short, cannot decode");
         return Ok(());
     };
-
-    log::log(&format!(
-        "[LOGIN]     challenge (from packet) = {}",
-        hex(&decoded.challenge)
-    ));
-    log::log(&format!(
-        "[LOGIN]     USER  = {:?}",
-        String::from_utf8_lossy(&decoded.user)
-    ));
-    // The client sends the password obfuscated (XOR challenge + nibble swap),
-    // not hashed -- after decoding this is the typed password in plaintext.
-    log::log(&format!(
-        "[LOGIN]     PASS  = {:?} ({})",
-        String::from_utf8_lossy(&decoded.pass),
-        hex(&decoded.pass)
-    ));
-    log::log(&format!(
-        "[LOGIN]     random       = {}",
-        hex(&decoded.random)
-    ));
-    log::log(&format!(
-        "[LOGIN]     hash(16)     = {}",
-        hex(&decoded.hash)
-    ));
-
-    let ok = decoded.user == VALID_USER && decoded.pass == VALID_PASS;
-    if ok {
-        log::log("[LOGIN]     >> credentials MATCH localhost/1234");
-    } else {
-        log::log(&format!(
-            "[LOGIN]     >> credentials DO NOT match {}/{}",
-            String::from_utf8_lossy(VALID_USER),
-            String::from_utf8_lossy(VALID_PASS)
-        ));
+    if decoded.challenge != *expected_challenge {
+        log::log("[login] !! credentials challenge mismatch");
+        return send_login_failure(stream);
     }
-
-    if strict && !ok {
-        log::log("[LOGIN]     STRICT mode: sending FAILURE");
-        // failure: payload[0]=0, error code, ... arg at payload[4]
-        net::write_packet(
-            stream,
-            OP_LOGIN_RESULT,
-            &[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        )
-    } else {
-        log::log("[LOGIN]     sending SUCCESS (payload[0]=1)");
-        net::write_packet(
-            stream,
-            OP_LOGIN_RESULT,
-            &[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        )?;
-        // Opcode 1003 drives the connection manager (FUN_0046B7C0) to state 4,
-        // which reconnects the shared socket to the game server. Without it
-        // the client sits after login and never connects.
-        log::log(
-            "[LOGIN]     sending opcode 1003 (game-server redirect -> \
-                  client should dial 127.0.0.1:10001)",
-        );
-        net::write_packet(stream, OP_GAME_REDIRECT, &payload::game_redirect(ip))
+    let username = String::from_utf8_lossy(&decoded.user).to_string();
+    let password = String::from_utf8_lossy(&decoded.pass).to_string();
+    if username.is_empty() {
+        log::log("[login] !! empty username");
+        return send_login_failure(stream);
     }
+    log::log(&format!(
+        "[login] auth attempt user={username:?} (password redacted)"
+    ));
+
+    let account_result = authenticate(state, &username, &password);
+    match account_result {
+        Ok(account) => {
+            // New login invalidates older sessions for this account.
+            let _ = state.storage.revoke_sessions_for_account(account.id);
+            let token = auth::generate_token();
+            let token_hash = auth::token_hash_hex(&token);
+            let expires_at = auth::session_expiry_login();
+            state
+                .storage
+                .create_session(&token_hash, account.id, &account.username, expires_at)
+                .map_err(io::Error::other)?;
+            let _ = state.storage.purge_expired_sessions(now_unix());
+
+            log::log(&format!(
+                "[login]     >> auth OK user={:?} account_id={} (session issued)",
+                account.username, account.id
+            ));
+            net::write_packet(
+                stream,
+                OP_LOGIN_RESULT,
+                &[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            )?;
+            log::log(&format!(
+                "[login]     sending opcode 1003 (world redirect -> {}:10001, token issued)",
+                state.ip
+            ));
+            net::write_packet(
+                stream,
+                OP_GAME_REDIRECT,
+                &payload::game_redirect_with_token(&state.ip, &token),
+            )
+        }
+        Err(reason) => {
+            log::log(&format!(
+                "[login]     >> auth FAILED user={username:?}: {reason}"
+            ));
+            send_login_failure(stream)
+        }
+    }
+}
+
+fn send_login_failure(stream: &mut TcpStream) -> io::Result<()> {
+    log::log("[login]     sending FAILURE (3000 payload[0]=0)");
+    net::write_packet(
+        stream,
+        OP_LOGIN_RESULT,
+        &[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    )
+}
+
+fn authenticate(
+    state: &LoginState,
+    username: &str,
+    password: &str,
+) -> Result<crate::domain::Account, String> {
+    if state.persist {
+        let Some(account) = state
+            .storage
+            .get_account_by_username(username)
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("unknown account".to_string());
+        };
+        if !auth::verify_password(&account.password_hash, password) {
+            return Err("wrong password".to_string());
+        }
+        Ok(account)
+    } else {
+        if let Some(account) = state
+            .storage
+            .get_account_by_username(username)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(account);
+        }
+        // PERSIST=0: create ephemeral guest account + starter character named
+        // after the username (created once, deleting it stays deleted).
+        let account = state
+            .storage
+            .create_account(username, "!guest")
+            .map_err(|e| e.to_string())?;
+        let char_name = guest_character_name(username);
+        if let Err(err) = state.storage.create_character(account.id, &char_name) {
+            log::log(&format!(
+                "[login] !! could not create starter character {char_name:?}: {err}"
+            ));
+        } else {
+            log::log(&format!(
+                "[login]     guest account {:?} created with starter character {:?}",
+                username, char_name
+            ));
+        }
+        Ok(account)
+    }
+}
+
+fn admin_handler(state: Arc<LoginState>) -> AdminHandler {
+    Arc::new(move |req: &Value| {
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        match cmd {
+            "status" => Ok(json!({
+                "service": "login",
+                "persist": state.persist,
+                "backend": state.storage.backend_name(),
+                "ip": state.ip,
+            })),
+            "create_user" => {
+                let username = req.get("username").and_then(Value::as_str).unwrap_or("").trim();
+                let password = req.get("password").and_then(Value::as_str).unwrap_or("");
+                if username.is_empty() || password.is_empty() {
+                    return Err("username and password are required".into());
+                }
+                let hash = auth::hash_password(password)?;
+                let account = state
+                    .storage
+                    .create_account(username, &hash)
+                    .map_err(|e| e.to_string())?;
+                log::log(&format!(
+                    "[login] admin created account {:?} (id {})",
+                    account.username, account.id
+                ));
+                Ok(json!({"id": account.id, "username": account.username}))
+            }
+            "delete_user" => {
+                let username = req.get("username").and_then(Value::as_str).unwrap_or("");
+                let removed = state
+                    .storage
+                    .delete_account(username)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"deleted": removed, "username": username}))
+            }
+            "set_password" => {
+                let username = req.get("username").and_then(Value::as_str).unwrap_or("");
+                let password = req.get("password").and_then(Value::as_str).unwrap_or("");
+                if password.is_empty() {
+                    return Err("password is required".into());
+                }
+                let Some(account) = state
+                    .storage
+                    .get_account_by_username(username)
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Err("account not found".into());
+                };
+                let hash = auth::hash_password(password)?;
+                state
+                    .storage
+                    .set_password_hash(account.id, &hash)
+                    .map_err(|e| e.to_string())?;
+                state
+                    .storage
+                    .revoke_sessions_for_account(account.id)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"updated": true, "username": username}))
+            }
+            "list_users" => {
+                let accounts = state.storage.list_accounts().map_err(|e| e.to_string())?;
+                let list: Vec<Value> = accounts
+                    .into_iter()
+                    .map(|a| json!({"id": a.id, "username": a.username, "created_at": a.created_at}))
+                    .collect();
+                Ok(json!({"users": list}))
+            }
+            other => Err(format!("unknown login admin command: {other}")),
+        }
+    })
+}
+
+/// Run the login server with an already-constructed storage backend.
+pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()> {
+    log::set_debug_protocol(args.common.debug_protocol);
+    log::log(&format!(
+        "[login] starting on port {} (persist={}, backend={})",
+        args.port,
+        args.storage.persist,
+        storage.backend_name()
+    ));
+
+    let state = Arc::new(LoginState {
+        storage,
+        persist: args.storage.persist,
+        ip: args.common.ip.clone(),
+        debug_protocol: args.common.debug_protocol,
+    });
+    admin::start(
+        "login",
+        &args.admin.admin_bind,
+        args.admin.port_or(DEFAULT_ADMIN_PORT),
+        args.admin.admin_token.clone(),
+        admin_handler(Arc::clone(&state)),
+    )?;
+
+    let listener = net::bind_listener(args.port, "login");
+    let handler: net::listener::ConnectionHandler =
+        Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&state)));
+    net::listener::accept_loop(listener, "login", handler)
 }
 
 /// Run the login server until the process is killed.
 pub fn run(args: Args) -> io::Result<()> {
-    let strict = args.strict;
-    log::log(&"=".repeat(70));
-    log::log("DAL mock LOGIN server");
-    log::log(&format!(
-        "  strict mode : {strict}  (valid = {}/{})",
-        String::from_utf8_lossy(VALID_USER),
-        String::from_utf8_lossy(VALID_PASS)
-    ));
-    log::log(&format!("  login port  : {}", args.port));
-    log::log(&"=".repeat(70));
-
-    let listener = net::bind_listener(args.port, "LOGIN");
-    let ip = args.common.ip.clone();
-    let handler: net::listener::ConnectionHandler =
-        std::sync::Arc::new(move |stream, addr| handle(stream, addr, strict, ip.clone()));
-    net::listener::accept_loop(listener, "LOGIN", handler)
+    let storage = open_storage(
+        args.storage.persist,
+        args.storage.db_url.as_deref(),
+        DEFAULT_SQLITE_PATH,
+    )
+    .map_err(io::Error::other)?;
+    run_with_storage(&args, storage)
 }
 
 #[cfg(test)]
@@ -208,5 +367,11 @@ mod tests {
         assert_eq!(payload.len(), 16);
         assert_eq!(&payload[..4], &[1, 2, 3, 4]);
         assert!(payload[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn guest_name_is_clamped() {
+        assert_eq!(guest_character_name("alice"), "alice");
+        assert!(guest_character_name(&"x".repeat(40)).len() <= 28);
     }
 }
