@@ -53,21 +53,8 @@ const ROOM_UPDATE_DELAY: Duration = Duration::from_millis(100);
 /// room-join roster.
 const FRIEND_NAMES: [&str; 4] = ["fren 1", "FRIEND_TWO", "fRENz3", "baabaa4"];
 
-/// Verified hero hashes (2016 hero-list entry values) assigned to fake
-/// players so the client-side loader `FUN_0044b780` spawns a varied roster
-/// instead of 11 clones of the local player's pick. See GAME.md §3 for the
-/// full verified set; any value >= 2 resolves in the category-0 unit map.
-const FAKE_HERO_HASHES: [u32; 9] = [
-    0x5FC2_B39A, // Balohan
-    0x6314_B5B9, // Bloondy
-    0x69AB_34F8, // Asiz
-    0x6EC1_9874, // Isabelle
-    0x7C35_17C9, // Veron
-    0x6681_D35A, // Stinger
-    0x7C38_FA89, // Zenna
-    0x6F3D_AFC3, // Belerop
-    0x7C34_2EC4, // Lien
-];
+/// Verified hero hashes were moved to `payload::HERO_HASHES_DARKNESS` /
+/// `payload::HERO_HASHES_LIGHT` (all 32 heroes, split by faction).
 
 /// Demo rows seeded into the in-memory 1006 waiting-room store (lobby
 /// "Waiting Room" panel). One page = 10 rows; status 1 = waiting, 2 = playing,
@@ -363,20 +350,30 @@ fn apply_map_rules(room: &mut payload::RoomInfo, map_id: u16) {
 /// 1-based (a 0 class crashes the client's title lookup). Roster records are
 /// guild-first (see `payload::roster_record`); each row's guild lines up with
 /// its own nickname.
-fn build_roster(common: &CommonArgs, max_players: u8) -> Vec<payload::Character> {
-    let mut local = payload::Character::new(&common.character);
-    local.guild_name = common.room.clone();
-    let mut players = vec![local];
+fn build_roster(
+    common: &CommonArgs,
+    max_players: u8,
+    local_slot: usize,
+    name_map: &[u8; payload::ROSTER_SLOTS],
+) -> Vec<payload::Character> {
     let count = (max_players as usize).clamp(1, payload::ROSTER_SLOTS);
-    players.extend((1..count).map(|index| {
-        let mut character = payload::Character::new(format!("Player {index:02}"));
-        character.class = 1 + (index % 4) as u8;
-        character.rank_point = 100 + index as u32 * 7;
-        character.win = (index * 3) as u16;
-        character.loss = index as u16;
-        character.guild_name = format!("Guild {index:02}");
-        character
-    }));
+    let mut players = Vec::with_capacity(count);
+    for index in 0..count {
+        if index == local_slot {
+            let mut local = payload::Character::new(&common.character);
+            local.guild_name = common.room.clone();
+            players.push(local);
+        } else {
+            let n = name_map[index] as usize;
+            let mut character = payload::Character::new(format!("Player {n:02}"));
+            character.class = 1 + (n % 4) as u8;
+            character.rank_point = 100 + n as u32 * 7;
+            character.win = (n * 3) as u16;
+            character.loss = n as u16;
+            character.guild_name = format!("Guild {n:02}");
+            players.push(character);
+        }
+    }
     players
 }
 
@@ -391,6 +388,9 @@ struct RoomSlots {
     closed: [bool; payload::ROSTER_SLOTS],
     vacated: [bool; payload::ROSTER_SLOTS],
     local_slot: usize,
+    /// Per-slot fake-player identity index (a permutation of 0..12); shuffled
+    /// by the Random Team modifier so the roster visibly reshuffles.
+    name_map: [u8; payload::ROSTER_SLOTS],
 }
 
 fn default_slot_team(index: usize, room: &payload::RoomInfo) -> u8 {
@@ -412,12 +412,17 @@ impl RoomSlots {
         for (index, team) in teams.iter_mut().enumerate() {
             *team = default_slot_team(index, room);
         }
+        let mut name_map = [0u8; payload::ROSTER_SLOTS];
+        for (index, value) in name_map.iter_mut().enumerate() {
+            *value = index as u8;
+        }
         Self {
             teams,
             ready: [1; payload::ROSTER_SLOTS],
             closed: [false; payload::ROSTER_SLOTS],
             vacated: [false; payload::ROSTER_SLOTS],
             local_slot: 0,
+            name_map,
         }
     }
 
@@ -457,10 +462,9 @@ fn build_room_payloads(
     slots: &RoomSlots,
     is_host: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    let players = build_roster(common, room.max_players);
+    let players = build_roster(common, room.max_players, slots.local_slot, &slots.name_map);
     let mut roster = payload::roster_block(&players, is_host, room);
     let mut state = payload::slot_state(&players, room);
-    let local_record = roster[0x79..0x79 + 0x47].to_vec();
     let max_players = (room.max_players as usize).min(payload::ROSTER_SLOTS);
     for index in 0..payload::ROSTER_SLOTS {
         let state_off = index * 5;
@@ -481,10 +485,6 @@ fn build_room_payloads(
             state[state_off..state_off + 5].copy_from_slice(&entry);
             roster[roster_state_off..roster_state_off + 5].copy_from_slice(&entry);
         }
-    }
-    if slots.local_slot != 0 && slots.local_slot < payload::ROSTER_SLOTS {
-        let dst = 0x79 + slots.local_slot * 0x47;
-        roster[dst..dst + 0x47].copy_from_slice(&local_record);
     }
     (roster, state)
 }
@@ -1216,6 +1216,57 @@ fn run_session(
                 // in the client map list; FUN_0046B1B0(0) shows hero selection).
                 // No 1003 redirect happens here -- the game connection stays
                 // open for hero selection (2016).
+                // Random Team modifier (PVP): shuffle the roster at game
+                // start. Slot halves stay tied to team bytes (0-5 Darkness /
+                // 6-11 Light), so moving the local player to a random occupied
+                // slot randomizes its team while preserving the balanced team
+                // counts the client validated. Fake-player identities are
+                // shuffled across the occupied slots too so the roster visibly
+                // reshuffles. The refreshed 1007/1008 are sent before 3010 so
+                // the room page applies them before transitioning to hero
+                // select (where app2+0xCC is derived from the 1007 nickname
+                // scan).
+                if room_info.mode == 0 && room_info.is_random_team {
+                    let max_players =
+                        (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                    let mut order: Vec<usize> = (0..max_players)
+                        .filter(|&i| slots.occupied(i, max_players))
+                        .collect();
+                    if order.len() > 1 {
+                        let rnd = random::bytes(order.len() + 2);
+                        for i in (1..order.len()).rev() {
+                            let j = rnd[i] as usize % (i + 1);
+                            order.swap(i, j);
+                        }
+                        let mut ids: Vec<u8> =
+                            order.iter().map(|&slot| slots.name_map[slot]).collect();
+                        for i in (1..ids.len()).rev() {
+                            let j = rnd[(i + 1) % rnd.len()] as usize % (i + 1);
+                            ids.swap(i, j);
+                        }
+                        for (k, &slot) in order.iter().enumerate() {
+                            slots.name_map[slot] = ids[k];
+                        }
+                        let new_slot = order[rnd[0] as usize % order.len()];
+                        let old_slot = slots.local_slot;
+                        // Swap identities: local takes new_slot (and its team),
+                        // old_slot gets a fake player. Carry the local ready
+                        // state so non-host rooms stay correct.
+                        slots.ready.swap(old_slot, new_slot);
+                        slots.local_slot = new_slot;
+                        if is_host {
+                            room_info.host_slot = new_slot as u8;
+                        }
+                        log::log(&format!(
+                            "[GAME] >> random-team start: local slot {old_slot} -> {new_slot} team={}; roster reshuffled; sending 1007/1008 before 3010",
+                            slots.teams[new_slot]
+                        ));
+                        let (roster_payload, state_payload) =
+                            build_room_payloads(common, &room_info, &slots, is_host);
+                        send(stream, OP_ROOM_ROSTER, &roster_payload)?;
+                        send(stream, OP_SLOT_STATE, &state_payload)?;
+                    }
+                }
                 log::log(&format!(
                     "[GAME] >> game start request (2010); sending 3010 \
                           (result=1, map_id={map_id})"
@@ -1325,35 +1376,79 @@ fn run_session(
                     *packet.payload.get(4).unwrap_or(&0),
                     *packet.payload.get(5).unwrap_or(&0),
                 ]);
-                // Assign each occupied slot its own hero hash so the client's
-                // loading-screen loader (FUN_0044b780, which runs after the
-                // map-load chain FUN_004ad8a0 succeeds) spawns a varied roster
-                // at the correct team spawn points. Closed/vacated slots get
-                // hash 0 so no phantom hero is created there. Random (hash 1)
-                // has no unit-map record, so resolve it to a real hero.
-                let occupied = (room_info.max_players as usize).min(12);
-                let local_hero = if hero >= 2 { hero } else { 0x5FC2_B39A };
-                let mut occupied_count = 0usize;
-                for index in 0..occupied {
-                    hero_hashes[index] = if slots.occupied(index, occupied) {
-                        occupied_count += 1;
-                        FAKE_HERO_HASHES[index % FAKE_HERO_HASHES.len()]
-                    } else {
-                        0
-                    };
+                // Assign each occupied slot a distinct hero from its own
+                // faction pool (no duplicates; Random cannot duplicate either).
+                // The hero-select 1019 broadcast keeps the local player's raw
+                // Random pick (hash 1) so the grid shows the "?" icon; the
+                // 1020 LOAD_GAME block carries the resolved actual hero hash
+                // because the loading spawner (FUN_0044b780) needs a concrete
+                // record for every occupied slot.
+                let local_slot = slots.local_slot;
+                let max_players = (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                let local_team = slots.teams[local_slot] & 1;
+                let local_pick = if hero >= 2 { Some(hero) } else { None };
+                let mut used: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+                let mut resolved = [0u32; 12];
+                if let Some(pick) = local_pick {
+                    resolved[local_slot] = pick;
+                    used[local_team as usize].push(pick);
                 }
-                hero_hashes[slots.local_slot] = local_hero;
+                let rnd = random::bytes(2);
+                let pick_unused = |pool: &[u32], used: &mut Vec<u32>, seed: usize| -> u32 {
+                    for step in 0..pool.len() {
+                        let hash = pool[(seed + step) % pool.len()];
+                        if !used.contains(&hash) {
+                            used.push(hash);
+                            return hash;
+                        }
+                    }
+                    let hash = pool[seed % pool.len()];
+                    used.push(hash);
+                    hash
+                };
+                let mut occupied_count = 0usize;
+                for index in 0..max_players {
+                    if !slots.occupied(index, max_players) {
+                        continue;
+                    }
+                    occupied_count += 1;
+                    if index == local_slot {
+                        continue;
+                    }
+                    let team = (slots.teams[index] & 1) as usize;
+                    let pool = payload::hero_pool_for_team(team as u8);
+                    let seed = rnd[team] as usize + index * 7;
+                    resolved[index] = pick_unused(pool, &mut used[team], seed);
+                }
+                if local_pick.is_none() {
+                    let team = local_team as usize;
+                    let pool = payload::hero_pool_for_team(local_team);
+                    let seed = rnd[team] as usize + local_slot * 7;
+                    resolved[local_slot] = pick_unused(pool, &mut used[team], seed);
+                }
+                hero_hashes = resolved;
+                // 1019 hero-select grid state: keep the local Random marker.
+                let mut hero_select_hashes = resolved;
+                if local_pick.is_none() {
+                    hero_select_hashes[local_slot] = 1;
+                }
                 log::log(&format!(
                     "[GAME] >> hero-select request (2016, team={team}, hero=0x{hero:X}); \
-                          assigning distinct hero hashes to {occupied_count} occupied slot(s) (local slot {}); \
-                          sending 3016 (result=1) + 1019 (hero state)",
-                    slots.local_slot
+                          {occupied_count} occupied slot(s), local slot {local_slot} team {local_team}; \
+                          {}",
+                    match local_pick {
+                        Some(pick) => format!("picked hero=0x{pick:X}"),
+                        None => format!(
+                            "RANDOM resolved to hero=0x{:X} (1019 keeps hash 1 '?')",
+                            resolved[local_slot]
+                        ),
+                    }
                 ));
                 send(stream, OP_HERO_SELECT_RES, &payload::hero_select_ack())?;
                 send(
                     stream,
                     OP_HERO_STATE,
-                    &payload::hero_state(&hero_hashes, &hero_states),
+                    &payload::hero_state(&hero_select_hashes, &hero_states),
                 )?;
 
                 send(
@@ -1363,11 +1458,12 @@ fn run_session(
                 )?;
 
                 // 1020 = LOAD_GAME (hero-selection complete). The pump
-                // (FUN_0043C770 case 0x3FC) copies the same 60 B hero-state
-                // block, starts the fade-out and sets screen state 3; the
-                // tick (FUN_0043B450 case 3) then closes the room connection
-                // and spawns the loading/game screen.
-                log::log("[GAME]     >> sending 1020 LOAD_GAME (hero-state block)");
+                // (FUN_0043C770 case 0x3FC) copies only hashes > 1 into
+                // app+0x6638 (slot hero hash for FUN_0044b780), starts the
+                // fade-out and sets screen state 3; the tick (FUN_0043B450
+                // case 3) then closes the room connection and spawns the
+                // loading/game screen.
+                log::log("[GAME]     >> sending 1020 LOAD_GAME (resolved hero-state block)");
                 send(
                     stream,
                     OP_LOAD_GAME,

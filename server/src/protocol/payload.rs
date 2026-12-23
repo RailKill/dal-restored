@@ -57,6 +57,63 @@ pub const HERO_IDS: [u32; 20] = [
     10003030, // Ireine
 ];
 
+/// All 32 hero hashes (the value sent in 2016 / copied into the 1019/1020
+/// hero-state block) split by faction. Computed from the primary category-0
+/// unit records in `PACK\DATA_PACK.DRP`: `djb2(0x1505, signed bytes) of the
+/// CP949 base name (record string s7 without NUL)`. The faction is bit 28 of
+/// the record flags (`flags & 0x10000000` = Light).
+///
+/// Team byte 0 (Empire of Darkness) uses [`HERO_HASHES_DARKNESS`]; team byte 1
+/// (Alliance of Light) uses [`HERO_HASHES_LIGHT`]. PVM rooms use the map's camp
+/// byte as the slot team byte, so the same lookup keeps the client's hero-select
+/// faction filter (`(resource.flags >> 28) & 1 == slot team byte`) satisfied.
+pub const HERO_HASHES_DARKNESS: [u32; 16] = [
+    0x6681_D35A, // Stinger
+    0x5FC2_B39A, // Balohan
+    0x69A7_EF13, // Arca & Urmi
+    0x7C34_2EC4, // Lien
+    0x6F3D_AFC3, // Belerop
+    0x7C35_17C9, // Veron
+    0x6314_B5B9, // Bloondy
+    0x69AB_34F8, // Asiz
+    0x6EC1_9874, // Isabelle
+    0x7C38_FA89, // Zenna
+    0x6B6A_3AD6, // Janus
+    0x5DDF_0D24, // Bhaint
+    0x5F5D_C3FF, // Bacchus
+    0x69A8_1BAC, // Arina
+    0x4C88_504B, // Grain
+    0x7C31_169E, // Glam
+];
+
+pub const HERO_HASHES_LIGHT: [u32; 16] = [
+    0x5376_0A94, // Dorothy
+    0x88EC_5130, // Ajax
+    0x644D_B8B2, // Seira
+    0x7E75_23FF, // Peiah
+    0x06C2_9B8D, // Terabellum
+    0x7C34_297C, // Lorraine
+    0x6A51_3675, // Lobelia
+    0x59E7_B6C5, // Rostin
+    0x6CAF_6BC8, // Junas
+    0x6EBE_A42F, // Ireine
+    0x7BAF_3142, // Blade
+    0x88ED_04F7, // Aiant
+    0x01A6_F908, // Illaroam
+    0x7C3A_507B, // Jiyan
+    0xE079_D866, // Red Furies
+    0x4C0C_9810, // Golsagh
+];
+
+/// Hero hash pool for a waiting-room/team byte (0 = Darkness, 1 = Light).
+pub fn hero_pool_for_team(team: u8) -> &'static [u32] {
+    if team & 1 == 0 {
+        &HERO_HASHES_DARKNESS
+    } else {
+        &HERO_HASHES_LIGHT
+    }
+}
+
 /// Build one 8-byte hero-card inventory entry (3005 block `+0x5b + slot*8`):
 /// `+0` card id (`hero_id * 100 + level`), `+4` active/using byte (`1` is
 /// required for MyInfo/hero-select to treat the hero as owned), `+5` duration
@@ -692,8 +749,11 @@ pub fn roster_block(players: &[Character], is_host: bool, room: &RoomInfo) -> Ve
         // Slot state: PVM uses the map faction byte for every occupied slot
         // (hero-select faction filter); PVP keeps alternating A/B parity.
         write_occupied_slot(&mut block, slot, slot_team(index, room));
-        // Player record; the 12 records fill the block exactly.
-        let record = roster_record(character, is_host && index == 0);
+        // Player record; the 12 records fill the block exactly. The host
+        // badge record is the host slot (room.host_slot), not always index 0
+        // (the local player's slot can be nonzero after a team switch or a
+        // random-team shuffle).
+        let record = roster_record(character, is_host && index == room.host_slot as usize);
         let offset = ROSTER_RECORD_OFFSET + index * 0x47;
         block[offset..offset + record.len()].copy_from_slice(&record);
     }
@@ -1287,11 +1347,15 @@ mod tests {
         assert_eq!(block[ROSTER_SLOT_OFFSET + 5], SLOT_OCCUPIED);
         assert_eq!(block[ROSTER_SLOT_OFFSET + 6], 1);
 
-        // Record 0: host flag 0 at +0x79 (record +0x00; is_host = true drives
-        // the row-0 Host badge), guild at record +0x02 (= +0x7B), nickname at
-        // record +0x13 (= +0x8C, the nickname-column base), class at record +0x30.
+        // Record 0 (non-host here, room.host_slot == 1): host flag 1 at
+        // +0x79 (record +0x00), guild at record +0x02, nickname at +0x13,
+        // class at +0x30. Record at host_slot (index 1) carries host flag 0.
         assert_eq!(
             &block[ROSTER_RECORD_OFFSET..ROSTER_RECORD_OFFSET + 2],
+            &1u16.to_le_bytes()
+        );
+        assert_eq!(
+            &block[ROSTER_RECORD_OFFSET + 0x47..ROSTER_RECORD_OFFSET + 0x47 + 2],
             &0u16.to_le_bytes()
         );
         assert_eq!(
@@ -1412,6 +1476,26 @@ mod tests {
         assert_eq!(&cmd[8..12], &0u32.to_le_bytes());
         assert_eq!(&cmd[12..16], &0x6EC19874u32.to_le_bytes());
         assert_eq!(&cmd[16..20], &3u32.to_le_bytes());
+    }
+
+    #[test]
+    fn hero_pools_are_16_unique_hashes_per_team() {
+        let mut all = Vec::new();
+        for pool in [&HERO_HASHES_DARKNESS, &HERO_HASHES_LIGHT] {
+            assert_eq!(pool.len(), 16);
+            for &h in pool.iter() {
+                assert!(h >= 2, "hero hash must be a real hash, not Random/Empty");
+                assert!(!all.contains(&h), "duplicate hero hash 0x{h:08X}");
+                all.push(h);
+            }
+        }
+        assert_eq!(all.len(), 32);
+        // Spot-check user-verified hashes.
+        assert!(HERO_HASHES_DARKNESS.contains(&0x5FC2_B39A)); // Balohan
+        assert!(HERO_HASHES_DARKNESS.contains(&0x6EC1_9874)); // Isabelle
+        assert!(HERO_HASHES_LIGHT.contains(&0x7C3A_507B)); // Jiyan
+        assert_eq!(hero_pool_for_team(0), &HERO_HASHES_DARKNESS);
+        assert_eq!(hero_pool_for_team(1), &HERO_HASHES_LIGHT);
     }
 
     #[test]
