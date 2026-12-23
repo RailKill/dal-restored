@@ -617,8 +617,9 @@ pub struct RoomInfo {
     pub camp: u8,
     /// `+0x3A..+0x3B` u16 LE: time-limit option index.
     pub time_limit_index: u16,
-    /// `+0x3C`: room lock flag (0 = editable, 1 = locked / not editable).
-    pub is_modifiable: bool,
+    /// `+0x3C`: host slot index (0-based; waiting-room row renderer compares
+    /// each slot index against this byte to show the Host badge).
+    pub host_slot: u8,
 }
 
 impl RoomInfo {
@@ -638,7 +639,7 @@ impl RoomInfo {
             max_players: ROSTER_SLOTS as u8,
             camp: 2,
             time_limit_index: 0,
-            is_modifiable: false,
+            host_slot: 0,
         }
     }
 }
@@ -653,7 +654,7 @@ impl RoomInfo {
 ///   room_name char[30] + NUL, room_password char[12] + NUL, rank-lock
 ///   words, mode byte (`0`=Siege PVP, `1`=PVM), map_id, is_random_team,
 ///   max_players byte (`+0x38`), camp byte (`+0x39`), time_limit_index u16,
-///   is_modifiable.
+///   host_slot.
 /// * `+0x3D..+0x78` 12 x 5-byte slot state (same block opcode 1008 carries).
 /// * `+0x79` 12 x 0x47-byte player records ([`roster_record`]), each leading
 ///   with a host-flag u16 (record 0's at `+0x79` drives the row-0 Host badge)
@@ -675,7 +676,7 @@ pub fn roster_block(players: &[Character], is_host: bool, room: &RoomInfo) -> Ve
     block[0x38] = room.max_players.min(ROSTER_SLOTS as u8);
     block[0x39] = room.camp;
     block[0x3A..0x3C].copy_from_slice(&room.time_limit_index.to_le_bytes());
-    block[0x3C] = u8::from(room.is_modifiable);
+    block[0x3C] = room.host_slot;
 
     let max_players = (room.max_players as usize).min(ROSTER_SLOTS);
     for index in 0..ROSTER_SLOTS {
@@ -1254,7 +1255,7 @@ mod tests {
             max_players: ROSTER_SLOTS as u8,
             camp: 2,
             time_limit_index: 2,
-            is_modifiable: true,
+            host_slot: 1,
             map_id: DEFAULT_MAP_ID,
         };
         let block = roster_block(&players, true, &room);
@@ -1275,7 +1276,7 @@ mod tests {
         assert_eq!(block[0x38], ROSTER_SLOTS as u8); // max_players
         assert_eq!(block[0x39], 2); // camp (PVP)
         assert_eq!(&block[0x3A..0x3C], &2u16.to_le_bytes()); // time_limit_index
-        assert_eq!(block[0x3C], 1); // is_modifiable
+        assert_eq!(block[0x3C], 1); // host_slot
 
         // Slot 0 occupied, team A (parity 0), ready; slot 1 occupied, team B.
         assert_eq!(block[ROSTER_SLOT_OFFSET], SLOT_OCCUPIED);

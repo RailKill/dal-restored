@@ -15,8 +15,10 @@
 //! * `2041` hero-select cancel -> answered with `3041` + `1019` (cleared)
 //! * `2039` chat user-list refresh every ~10s -> answered with `3039`
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,12 +29,14 @@ use crate::log;
 use crate::net;
 use crate::protocol::payload;
 use crate::protocol::{
-    OP_CHALLENGE, OP_CHAT_USER_LIST_REFRESH_REQ, OP_CHAT_USER_LIST_RES, OP_ENTER_LOBBY_RES,
+    OP_CHALLENGE, OP_CHANGE_TEAM_REQ, OP_CHANGE_TEAM_RES, OP_CHAT_USER_LIST_REFRESH_REQ,
+    OP_CHAT_USER_LIST_RES, OP_CLOSE_SLOT_REQ, OP_CLOSE_SLOT_RES, OP_ENTER_LOBBY_RES,
     OP_GAME_ENTER_ACK, OP_GAME_EXIT_REQ, OP_GAME_EXIT_RES, OP_GAME_REDIRECT, OP_GAME_START_REQ,
-    OP_GAME_START_RES, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES, OP_HERO_SELECT_REQ,
-    OP_HERO_SELECT_RES, OP_HERO_STATE, OP_KEY_EXCHANGE, OP_LOADING_COMPLETE, OP_LOAD_GAME,
-    OP_LOBBY_EXIT_REQ, OP_LOBBY_EXIT_RES, OP_LOBBY_JOIN_REQ, OP_LOCAL_SLOT_LATCH,
-    OP_MAP_SELECT_REQ, OP_MAP_SELECT_RES, OP_PLAYER_INFO, OP_RESULT_DATA, OP_RESULT_GO,
+    OP_GAME_START_RES, OP_GENERAL_CHAT, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES,
+    OP_HERO_SELECT_REQ, OP_HERO_SELECT_RES, OP_HERO_STATE, OP_KEY_EXCHANGE, OP_LOADING_COMPLETE,
+    OP_LOAD_GAME, OP_LOBBY_EXIT_REQ, OP_LOBBY_EXIT_RES, OP_LOBBY_JOIN_REQ, OP_LOCAL_SLOT_LATCH,
+    OP_MAP_SELECT_REQ, OP_MAP_SELECT_RES, OP_MODIFY_ROOM_REQ, OP_MODIFY_ROOM_RES, OP_PLAYER_INFO,
+    OP_QUICK_JOIN_REQ, OP_QUICK_JOIN_RES, OP_READY_REQ, OP_RESULT_DATA, OP_RESULT_GO,
     OP_RESULT_REQ, OP_ROOM_CONTENT_REQ, OP_ROOM_CREATE_REQ, OP_ROOM_CREATE_RES, OP_ROOM_JOIN_REQ,
     OP_ROOM_JOIN_RES, OP_ROOM_LIST_REQ, OP_ROOM_MEMBER_LIST, OP_ROOM_ROSTER, OP_ROOM_ROW_TABLE,
     OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT, OP_TUTORIAL_CANCEL, OP_TUTORIAL_REQ,
@@ -159,6 +163,16 @@ impl WaitingRoomStore {
         }
     }
 
+    fn update(&mut self, index: u16, row: payload::WaitingRoomRow) {
+        if let Some(slot) = self.rooms.get_mut(index as usize) {
+            *slot = Some(row);
+        }
+    }
+
+    fn get(&self, index: u16) -> Option<payload::WaitingRoomRow> {
+        self.rooms.get(index as usize).cloned().flatten()
+    }
+
     fn page(&self, page: u16) -> Vec<Option<payload::WaitingRoomRow>> {
         let start = page as usize * WAITING_ROOM_ROWS_PER_PAGE as usize;
         (0..WAITING_ROOM_ROWS_PER_PAGE as usize)
@@ -224,21 +238,40 @@ pub struct Args {
     pub common: CommonArgs,
 }
 
-fn handle(
-    stream: TcpStream,
-    addr: SocketAddr,
-    common: Arc<CommonArgs>,
-    rooms: Arc<Mutex<WaitingRoomStore>>,
-) {
+struct RoomMembership {
+    host: Option<u64>,
+    members: Vec<u64>,
+}
+
+/// Shared state for every GAME connection: the waiting-room table, room
+/// membership/host tracking, and cloned sockets used for lobby broadcasts.
+struct ServerState {
+    rooms: Mutex<WaitingRoomStore>,
+    room_members: Mutex<HashMap<u16, RoomMembership>>,
+    chat_clients: Mutex<Vec<(u64, TcpStream)>>,
+    next_client_id: AtomicU64,
+}
+
+fn handle(stream: TcpStream, addr: SocketAddr, common: Arc<CommonArgs>, state: Arc<ServerState>) {
     let mut stream = stream;
+    let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     log::log(&format!(
         "[GAME] connection from {}  (port {DEFAULT_PORT})",
         addr_string(addr)
     ));
+    if let Ok(peer) = stream.try_clone() {
+        state.chat_clients.lock().unwrap().push((client_id, peer));
+    }
 
-    if let Err(err) = run_session(&mut stream, &common, &rooms) {
+    if let Err(err) = run_session(&mut stream, &common, &state, client_id) {
         log::log(&format!("[GAME] connection error: {err}"));
     }
+    cleanup_client_rooms(&state, &common, client_id);
+    state
+        .chat_clients
+        .lock()
+        .unwrap()
+        .retain(|(id, _)| *id != client_id);
     log::log(&format!(
         "[GAME] connection from {} closed",
         addr_string(addr)
@@ -331,6 +364,251 @@ fn build_roster(common: &CommonArgs, max_players: u8) -> Vec<payload::Character>
     players
 }
 
+/// Per-session mutable waiting-room slot state. The base roster always
+/// contains the local player plus fake players up to the map cap; `closed`
+/// (occupancy 1) and `vacated` (open/empty, occupancy 0) remove/disable slots,
+/// and `teams` overrides each occupied slot's team byte.
+#[derive(Clone)]
+struct RoomSlots {
+    teams: [u8; payload::ROSTER_SLOTS],
+    ready: [u8; payload::ROSTER_SLOTS],
+    closed: [bool; payload::ROSTER_SLOTS],
+    vacated: [bool; payload::ROSTER_SLOTS],
+    local_slot: usize,
+}
+
+fn default_slot_team(index: usize, room: &payload::RoomInfo) -> u8 {
+    if room.mode == 1 {
+        room.camp & 1
+    } else {
+        let max_players = (room.max_players as usize).clamp(1, payload::ROSTER_SLOTS);
+        if index < (max_players / 2).max(1) {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+impl RoomSlots {
+    fn new(room: &payload::RoomInfo) -> Self {
+        let mut teams = [0u8; payload::ROSTER_SLOTS];
+        for (index, team) in teams.iter_mut().enumerate() {
+            *team = default_slot_team(index, room);
+        }
+        Self {
+            teams,
+            ready: [1; payload::ROSTER_SLOTS],
+            closed: [false; payload::ROSTER_SLOTS],
+            vacated: [false; payload::ROSTER_SLOTS],
+            local_slot: 0,
+        }
+    }
+
+    fn sync_room(&mut self, room: &payload::RoomInfo) {
+        for (index, team) in self.teams.iter_mut().enumerate() {
+            if !self.closed[index] && !self.vacated[index] {
+                *team = default_slot_team(index, room);
+            }
+        }
+    }
+
+    fn close(&mut self, index: usize) {
+        if index < payload::ROSTER_SLOTS {
+            self.closed[index] = true;
+            self.vacated[index] = true;
+        }
+    }
+
+    fn open(&mut self, index: usize) {
+        if index < payload::ROSTER_SLOTS {
+            self.closed[index] = false;
+            self.vacated[index] = true;
+        }
+    }
+
+    fn occupied(&self, index: usize, max_players: usize) -> bool {
+        index < max_players.min(payload::ROSTER_SLOTS)
+            && !self.closed[index]
+            && !self.vacated[index]
+    }
+}
+
+/// Build 1007 roster + 1008 slot-state payloads from the session slot state.
+fn build_room_payloads(
+    common: &CommonArgs,
+    room: &payload::RoomInfo,
+    slots: &RoomSlots,
+    is_host: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let players = build_roster(common, room.max_players);
+    let mut roster = payload::roster_block(&players, is_host, room);
+    let mut state = payload::slot_state(&players, room);
+    let local_record = roster[0x79..0x79 + 0x47].to_vec();
+    let max_players = (room.max_players as usize).min(payload::ROSTER_SLOTS);
+    for index in 0..payload::ROSTER_SLOTS {
+        let state_off = index * 5;
+        let roster_state_off = 0x3D + state_off;
+        let record_off = 0x79 + index * 0x47;
+        if index >= max_players || slots.closed[index] {
+            let entry = [1u8, 0, 0, 0, 0];
+            state[state_off..state_off + 5].copy_from_slice(&entry);
+            roster[roster_state_off..roster_state_off + 5].copy_from_slice(&entry);
+            roster[record_off..record_off + 0x47].fill(0);
+        } else if slots.vacated[index] {
+            state[state_off..state_off + 5].fill(0);
+            roster[roster_state_off..roster_state_off + 5].fill(0);
+            roster[record_off..record_off + 0x47].fill(0);
+        } else {
+            let team = slots.teams[index];
+            let entry = [2u8, team, slots.ready[index], 0, 0];
+            state[state_off..state_off + 5].copy_from_slice(&entry);
+            roster[roster_state_off..roster_state_off + 5].copy_from_slice(&entry);
+        }
+    }
+    if slots.local_slot != 0 && slots.local_slot < payload::ROSTER_SLOTS {
+        let dst = 0x79 + slots.local_slot * 0x47;
+        roster[dst..dst + 0x47].copy_from_slice(&local_record);
+    }
+    (roster, state)
+}
+
+fn send_room_refresh(
+    stream: &mut TcpStream,
+    common: &CommonArgs,
+    room: &payload::RoomInfo,
+    slots: &RoomSlots,
+    is_host: bool,
+) -> io::Result<()> {
+    let (roster, state) = build_room_payloads(common, room, slots, is_host);
+    send(stream, OP_ROOM_ROSTER, &roster)?;
+    send(stream, OP_SLOT_STATE, &state)?;
+    Ok(())
+}
+
+fn broadcast_general_chat(state: &ServerState, body: &[u8]) {
+    let mut clients = state.chat_clients.lock().unwrap();
+    clients.retain_mut(|(_, sock)| net::write_packet(sock, OP_GENERAL_CHAT, body).is_ok());
+}
+
+fn room_info_from_row(
+    room_index: u16,
+    row: &payload::WaitingRoomRow,
+    common: &CommonArgs,
+) -> payload::RoomInfo {
+    let mut info = payload::RoomInfo::new(row.name.clone());
+    info.number = u32::from(room_index) + 1;
+    info.password.clear();
+    info.rank_lock_from = row.rank_min.min(u16::MAX as u32) as u16;
+    info.rank_lock_to = row.rank_max.min(u16::MAX as u32) as u16;
+    info.mode = row.mode;
+    info.is_random_team = row.is_random_team;
+    info.host_slot = 0;
+    info.map_id = default_map_for_mode(row.mode, common.map_id);
+    let map_id = info.map_id;
+    apply_map_rules(&mut info, map_id);
+    info
+}
+
+fn register_room_member(
+    state: &ServerState,
+    room_index: u16,
+    client_id: u64,
+    make_host_if_none: bool,
+) -> bool {
+    let mut map = state.room_members.lock().unwrap();
+    let entry = map.entry(room_index).or_insert(RoomMembership {
+        host: None,
+        members: Vec::new(),
+    });
+    if !entry.members.contains(&client_id) {
+        entry.members.push(client_id);
+    }
+    if entry.host.is_none() && make_host_if_none {
+        entry.host = Some(client_id);
+    }
+    entry.host == Some(client_id)
+}
+
+fn refresh_room_members(
+    state: &ServerState,
+    common: &CommonArgs,
+    room_index: u16,
+    host: Option<u64>,
+    members: &[u64],
+) {
+    let Some(row) = state.rooms.lock().unwrap().get(room_index) else {
+        return;
+    };
+    let room_info = room_info_from_row(room_index, &row, common);
+    let slots = RoomSlots::new(&room_info);
+    let mut clients = state.chat_clients.lock().unwrap();
+    for (client_id, sock) in clients.iter_mut() {
+        if !members.contains(client_id) {
+            continue;
+        }
+        let (roster, state_payload) =
+            build_room_payloads(common, &room_info, &slots, host == Some(*client_id));
+        let _ = net::write_packet(sock, OP_ROOM_ROSTER, &roster);
+        let _ = net::write_packet(sock, OP_SLOT_STATE, &state_payload);
+    }
+}
+
+fn leave_room_member(state: &ServerState, common: &CommonArgs, room_index: u16, client_id: u64) {
+    enum Outcome {
+        None,
+        Removed,
+        Remaining(Option<u64>, Vec<u64>),
+    }
+    let outcome = {
+        let mut map = state.room_members.lock().unwrap();
+        if let Some(entry) = map.get_mut(&room_index) {
+            let was_host = entry.host == Some(client_id);
+            entry.members.retain(|&id| id != client_id);
+            if was_host {
+                entry.host = entry.members.first().copied();
+            }
+            if entry.members.is_empty() {
+                map.remove(&room_index);
+                Outcome::Removed
+            } else {
+                Outcome::Remaining(entry.host, entry.members.clone())
+            }
+        } else {
+            Outcome::None
+        }
+    };
+    match outcome {
+        Outcome::None => {}
+        Outcome::Removed => {
+            state.rooms.lock().unwrap().remove(room_index);
+            log::log(&format!(
+                "[GAME] >> room {room_index} removed: last player left"
+            ));
+        }
+        Outcome::Remaining(host, members) => {
+            log::log(&format!(
+                "[GAME] >> player left room {room_index}; members={members:?}, host={host:?}"
+            ));
+            refresh_room_members(state, common, room_index, host, &members);
+        }
+    }
+}
+
+fn cleanup_client_rooms(state: &ServerState, common: &CommonArgs, client_id: u64) {
+    let indices: Vec<u16> = state
+        .room_members
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, membership)| membership.members.contains(&client_id))
+        .map(|(&index, _)| index)
+        .collect();
+    for index in indices {
+        leave_room_member(state, common, index, client_id);
+    }
+}
+
 /// Broadcast per-player presence so the game screen sees all 12 slots
 /// occupied -- 1019 hero-state (a test hero hash for every slot; hash >= 2 =
 /// occupied) plus 1008 slot-state built from the roster. The 1019 handler is
@@ -341,6 +619,7 @@ fn broadcast_player_presence(
     common: &CommonArgs,
     room: &payload::RoomInfo,
     selected_hashes: &[u32; 12],
+    slots: &RoomSlots,
 ) -> io::Result<()> {
     let mut hashes = [0u32; 12];
     for (index, hash) in hashes.iter_mut().enumerate() {
@@ -360,8 +639,8 @@ fn broadcast_player_presence(
         OP_HERO_STATE,
         &payload::hero_state(&hashes, &states),
     )?;
-    let roster = build_roster(common, room.max_players);
-    send(stream, OP_SLOT_STATE, &payload::slot_state(&roster, room))?;
+    let (_, state) = build_room_payloads(common, room, slots, false);
+    send(stream, OP_SLOT_STATE, &state)?;
     log::log(&format!(
         "[GAME]     >> broadcast 1019 hero-state ({} occupied slot(s)) + 1008 slot-state (roster, max {})",
         room.max_players, room.max_players
@@ -372,7 +651,8 @@ fn broadcast_player_presence(
 fn run_session(
     stream: &mut TcpStream,
     common: &CommonArgs,
-    rooms: &Mutex<WaitingRoomStore>,
+    state: &ServerState,
+    client_id: u64,
 ) -> io::Result<()> {
     let challenge = random::challenge();
     log::log(&format!("[GAME] generated challenge = {}", hex(&challenge)));
@@ -389,6 +669,7 @@ fn run_session(
     let mut room_info = payload::RoomInfo::new(common.room.clone());
     room_info.map_id = map_id;
     apply_map_rules(&mut room_info, map_id);
+    let mut slots = RoomSlots::new(&room_info);
     // Hero-selection state for the 1019 hero-state broadcast: 12 slot hero
     // hashes (u32 LE) + 12 per-slot state bytes. The local player is roster
     // record 0 (slot 0 / team A); the state bytes have no known reader in
@@ -416,7 +697,13 @@ fn run_session(
     // Index assigned to a room this session created, so leaving the room
     // frees that waiting-room slot again.
     let mut current_room_index: Option<u16> = None;
+    let mut is_host = false;
     while let Some(packet) = net::read_packet(stream)? {
+        if let Some(index) = current_room_index {
+            if let Some(membership) = state.room_members.lock().unwrap().get(&index) {
+                is_host = membership.host == Some(client_id);
+            }
+        }
         log::log(&format!(
             "[GAME] <-- RECV opcode={} (0x{:X}) len={}",
             packet.opcode,
@@ -535,6 +822,7 @@ fn run_session(
                 room_info.is_random_team = is_random_team;
                 room_info.map_id = map_id;
                 apply_map_rules(&mut room_info, map_id);
+                slots = RoomSlots::new(&room_info);
 
                 let waiting_row = payload::WaitingRoomRow {
                     status: 1,
@@ -547,12 +835,13 @@ fn run_session(
                     mode: room_info.mode,
                     is_random_team: room_info.is_random_team,
                 };
-                let Some(room_index) = rooms.lock().unwrap().insert(waiting_row) else {
+                let Some(room_index) = state.rooms.lock().unwrap().insert(waiting_row) else {
                     log::log("[GAME] !! waiting-room store is full; rejecting room create");
                     send(stream, OP_ROOM_CREATE_RES, &[0u8, 1, 0, 0])?;
                     continue;
                 };
                 current_room_index = Some(room_index);
+                is_host = register_room_member(state, room_index, client_id, true);
                 room_info.number = u32::from(room_index) + 1;
 
                 log::log(&format!(
@@ -591,14 +880,11 @@ fn run_session(
                 // payload::roster_block. Sent right after the 3006 ack so the
                 // room page has a populated roster to render. The local player
                 // is record 0 and the host (is_host = true -> row-0 Host badge).
-                let roster = build_roster(common, room_info.max_players);
-                let roster_payload = payload::roster_block(&roster, true, &room_info);
-                let state_payload = payload::slot_state(&roster, &room_info);
+                let (roster_payload, state_payload) =
+                    build_room_payloads(common, &room_info, &slots, is_host);
                 log::log(&format!(
-                    "[GAME] >> sending 1007 (roster block {} B, {} player(s), \
-                          room {:?}) + 1008 (slot state {} B)",
+                    "[GAME] >> sending 1007 (roster block {} B, room {:?}) + 1008 (slot state {} B)",
                     roster_payload.len(),
-                    roster.len(),
                     room_info.name,
                     state_payload.len()
                 ));
@@ -620,8 +906,10 @@ fn run_session(
                     "[GAME] >> room-join request (2007, UNVERIFIED PROBE payload); \
                           sending 3007 (room join response) + 3028 (guild update) + 1007 + 1008",
                 );
-                current_room_index = None;
-                let room_index: u16 = 0;
+                let room_index = u16::from_le_bytes([
+                    *packet.payload.first().unwrap_or(&0),
+                    *packet.payload.get(1).unwrap_or(&0),
+                ]);
                 let res_3007 = [
                     1u8,  // result = success
                     0x00, // reason = none
@@ -636,17 +924,237 @@ fn run_session(
                     &payload::guild_update(&common.room, payload::GUILD_STATUS_IN_GUILD),
                 )?;
 
-                room_info = payload::RoomInfo::new(common.room.clone());
-                room_info.is_modifiable = true;
-                room_info.mode = 0;
-                map_id = default_map_for_mode(0, common.map_id);
-                room_info.map_id = map_id;
-                apply_map_rules(&mut room_info, map_id);
-                let roster = build_roster(common, room_info.max_players);
-                let roster_payload = payload::roster_block(&roster, false, &room_info);
-                let state_payload = payload::slot_state(&roster, &room_info);
+                let stored_row = state.rooms.lock().unwrap().get(room_index);
+                if let Some(row) = stored_row {
+                    room_info = room_info_from_row(room_index, &row, common);
+                    room_info.host_slot = 0;
+                    map_id = room_info.map_id;
+                } else {
+                    room_info = payload::RoomInfo::new(common.room.clone());
+                    room_info.number = u32::from(room_index) + 1;
+                    room_info.host_slot = 0;
+                    room_info.mode = 0;
+                    map_id = default_map_for_mode(0, common.map_id);
+                    room_info.map_id = map_id;
+                    apply_map_rules(&mut room_info, map_id);
+                }
+                slots = RoomSlots::new(&room_info);
+                current_room_index = Some(room_index);
+                is_host = register_room_member(state, room_index, client_id, true);
+                if !is_host {
+                    slots.ready[slots.local_slot] = 0;
+                }
+                let (roster_payload, state_payload) =
+                    build_room_payloads(common, &room_info, &slots, is_host);
                 send(stream, OP_ROOM_ROSTER, &roster_payload)?;
                 send(stream, OP_SLOT_STATE, &state_payload)?;
+            }
+            OP_CHANGE_TEAM_REQ => {
+                let target = u16::from_le_bytes([
+                    *packet.payload.first().unwrap_or(&0),
+                    *packet.payload.get(1).unwrap_or(&0),
+                ]) as u8;
+                let max_players = (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                let team_capacity = (max_players / 2).max(1);
+                let current = slots.teams[0];
+                let res = if target > 1 {
+                    log::log(&format!(
+                        "[GAME] >> change-team request invalid target={target}"
+                    ));
+                    [0u8, 12]
+                } else if target == current {
+                    log::log(&format!(
+                        "[GAME] >> change-team request to current team={target}; ack success"
+                    ));
+                    [1u8, 0]
+                } else {
+                    let count = (0..max_players)
+                        .filter(|&i| slots.occupied(i, max_players) && slots.teams[i] == target)
+                        .count();
+                    let free_slot = (0..max_players).find(|&i| {
+                        slots.teams[i] == target && !slots.closed[i] && slots.vacated[i]
+                    });
+                    if let Some(new_slot) = free_slot {
+                        let old_slot = slots.local_slot;
+                        let local_ready = slots.ready[old_slot];
+                        slots.vacated[old_slot] = true;
+                        slots.closed[old_slot] = false;
+                        slots.ready[old_slot] = 0;
+                        slots.vacated[new_slot] = false;
+                        slots.closed[new_slot] = false;
+                        slots.teams[new_slot] = target;
+                        slots.ready[new_slot] = local_ready;
+                        slots.local_slot = new_slot;
+                        if is_host {
+                            room_info.host_slot = slots.local_slot as u8;
+                        }
+                        log::log(&format!(
+                            "[GAME] >> change-team request: local slot {old_slot} -> {new_slot} team={target} ({count}/{team_capacity}); sending 3012 + 1007/1008"
+                        ));
+                        [1u8, 0]
+                    } else if count >= team_capacity {
+                        log::log(&format!(
+                            "[GAME] >> change-team request to team={target} rejected: team full ({count}/{team_capacity})"
+                        ));
+                        [0u8, 14] // MSG_WAITROOM_TEAM_FULL
+                    } else {
+                        log::log(&format!(
+                            "[GAME] >> change-team request to team={target} rejected: no open slot on team"
+                        ));
+                        [0u8, 14]
+                    }
+                };
+                send(stream, OP_CHANGE_TEAM_RES, &res)?;
+                if res[0] == 1 {
+                    send_room_refresh(stream, common, &room_info, &slots, is_host)?;
+                }
+            }
+            OP_CLOSE_SLOT_REQ => {
+                let slot = u16::from_le_bytes([
+                    *packet.payload.first().unwrap_or(&0),
+                    *packet.payload.get(1).unwrap_or(&0),
+                ]) as usize;
+                let action = u16::from_le_bytes([
+                    *packet.payload.get(2).unwrap_or(&0),
+                    *packet.payload.get(3).unwrap_or(&0),
+                ]);
+                let max_players = (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                if slot >= max_players {
+                    log::log(&format!(
+                        "[GAME] >> close-slot request invalid slot={slot} (max {max_players}); ack failure"
+                    ));
+                    send(stream, OP_CLOSE_SLOT_RES, &[0u8, 12])?;
+                } else {
+                    if action == 0 {
+                        slots.open(slot);
+                        log::log(&format!(
+                            "[GAME] >> open-slot request slot={slot}; sending 3015 + 1007/1008"
+                        ));
+                    } else {
+                        slots.close(slot);
+                        log::log(&format!(
+                            "[GAME] >> close-slot request slot={slot}; sending 3015 + 1007/1008"
+                        ));
+                    }
+                    send(stream, OP_CLOSE_SLOT_RES, &[1u8, 0])?;
+                    send_room_refresh(stream, common, &room_info, &slots, is_host)?;
+                }
+            }
+            OP_QUICK_JOIN_REQ => {
+                let requested_mode = *packet.payload.get(14).unwrap_or(&0);
+                let waiting = state.rooms.lock().unwrap().waiting_rooms();
+                let candidates: Vec<(u16, payload::WaitingRoomRow)> = waiting
+                    .into_iter()
+                    .filter(|(_, row)| row.mode == requested_mode && !row.has_password)
+                    .collect();
+                let chosen = if candidates.is_empty() {
+                    None
+                } else {
+                    let pick = random::bytes(1)[0] as usize % candidates.len();
+                    Some(candidates[pick].clone())
+                };
+                if let Some((room_index, row)) = chosen {
+                    log::log(&format!(
+                        "[GAME] >> quick-join request (mode={requested_mode}); picked room_index={room_index} name={:?}; sending 3018 + 3028 + 1007 + 1008",
+                        row.name
+                    ));
+                    room_info = payload::RoomInfo::new(row.name.clone());
+                    room_info.number = u32::from(room_index) + 1;
+                    room_info.password.clear();
+                    room_info.rank_lock_from = row.rank_min.min(u16::MAX as u32) as u16;
+                    room_info.rank_lock_to = row.rank_max.min(u16::MAX as u32) as u16;
+                    room_info.mode = row.mode;
+                    room_info.is_random_team = row.is_random_team;
+                    room_info.host_slot = 0;
+                    map_id = default_map_for_mode(row.mode, common.map_id);
+                    room_info.map_id = map_id;
+                    apply_map_rules(&mut room_info, map_id);
+                    slots = RoomSlots::new(&room_info);
+                    current_room_index = Some(room_index);
+                    is_host = register_room_member(state, room_index, client_id, true);
+                    if !is_host {
+                        slots.ready[slots.local_slot] = 0;
+                    }
+                    let res_3018 = [1u8, 0u8, (room_index & 0xff) as u8, (room_index >> 8) as u8];
+                    send(stream, OP_QUICK_JOIN_RES, &res_3018)?;
+                    send(
+                        stream,
+                        OP_GUILD_UPDATE,
+                        &payload::guild_update(&common.room, payload::GUILD_STATUS_IN_GUILD),
+                    )?;
+                    send_room_refresh(stream, common, &room_info, &slots, is_host)?;
+                } else {
+                    log::log(&format!(
+                        "[GAME] >> quick-join request (mode={requested_mode}); no available room; sending 3018 failure"
+                    ));
+                    // reason 17 -> MSG_LOBBY_NOT_ENTER_ROOM
+                    send(stream, OP_QUICK_JOIN_RES, &[0u8, 17, 0, 0])?;
+                }
+            }
+            OP_MODIFY_ROOM_REQ => {
+                let new_name = ansi_field(&packet.payload, 0x00, 30);
+                let new_password = ansi_field(&packet.payload, 0x1F, 12);
+                let payload_byte = |off: usize| packet.payload.get(off).copied().unwrap_or(0);
+                let rank_lock_from = u16::from_le_bytes([payload_byte(0x2C), payload_byte(0x2D)]);
+                let rank_lock_to = u16::from_le_bytes([payload_byte(0x2E), payload_byte(0x2F)]);
+                let new_mode = packet.payload.get(0x38).copied().unwrap_or(room_info.mode);
+                let new_random = packet
+                    .payload
+                    .get(0x39)
+                    .map(|&b| b != 0)
+                    .unwrap_or(room_info.is_random_team);
+                let mode_changed = new_mode != room_info.mode;
+                if !new_name.is_empty() {
+                    room_info.name = new_name;
+                }
+                room_info.password = new_password;
+                room_info.rank_lock_from = rank_lock_from;
+                room_info.rank_lock_to = rank_lock_to;
+                room_info.mode = new_mode;
+                room_info.is_random_team = new_random;
+                if mode_changed {
+                    map_id = default_map_for_mode(new_mode, common.map_id);
+                    room_info.map_id = map_id;
+                    apply_map_rules(&mut room_info, map_id);
+                    slots = RoomSlots::new(&room_info);
+                } else {
+                    slots.sync_room(&room_info);
+                }
+                let max_players = (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                let occupied = (0..max_players)
+                    .filter(|&i| slots.occupied(i, max_players))
+                    .count()
+                    .max(1) as u16;
+                let updated_row = payload::WaitingRoomRow {
+                    status: 1,
+                    name: room_info.name.clone(),
+                    players: occupied,
+                    players_max: room_info.max_players as u16,
+                    rank_min: room_info.rank_lock_from as u32,
+                    rank_max: room_info.rank_lock_to as u32,
+                    has_password: !room_info.password.is_empty(),
+                    mode: room_info.mode,
+                    is_random_team: room_info.is_random_team,
+                };
+                if let Some(index) = current_room_index {
+                    state.rooms.lock().unwrap().update(index, updated_row);
+                }
+                log::log(&format!(
+                    "[GAME] >> modify-room request (name={:?}, mode={}, map_id={}, random_team={}); sending 3040{} + 1007 + 1008",
+                    room_info.name,
+                    room_info.mode,
+                    room_info.map_id,
+                    room_info.is_random_team,
+                    if mode_changed { " + 3011 (map refresh)" } else { "" }
+                ));
+                send(stream, OP_MODIFY_ROOM_RES, &[1u8, 0])?;
+                if mode_changed {
+                    // 3011 sets the client's pending map-refresh flag so the
+                    // following 1007 redraws the room map widget for the new
+                    // mode's map list (PVM maps 5/6/7).
+                    send(stream, OP_MAP_SELECT_RES, &payload::map_ack(map_id))?;
+                }
+                send_room_refresh(stream, common, &room_info, &slots, is_host)?;
             }
             OP_GAME_START_REQ => {
                 // 2010 = game start request (4 B payload), sent by the room-page
@@ -677,6 +1185,7 @@ fn run_session(
                 map_id = requested_map_id;
                 room_info.map_id = requested_map_id;
                 apply_map_rules(&mut room_info, requested_map_id);
+                slots.sync_room(&room_info);
                 log::log(&format!(
                     "[GAME] >> map-select request (2011, map_id={requested_map_id}); \
                           sending 3011 (result=1, map_id={requested_map_id}) + 1007/1008 \
@@ -693,23 +1202,20 @@ fn run_session(
                 // FUN_0046A720 to redraw the room's map widget from the new
                 // header map_id (+0x35); re-send the full room state so the
                 // waiting room uses the selected map (and 2010 later echoes it).
-                let roster = build_roster(common, room_info.max_players);
-                send(
-                    stream,
-                    OP_ROOM_ROSTER,
-                    &payload::roster_block(&roster, true, &room_info),
-                )?;
-                send(
-                    stream,
-                    OP_SLOT_STATE,
-                    &payload::slot_state(&roster, &room_info),
-                )?;
+                let (roster_payload, state_payload) =
+                    build_room_payloads(common, &room_info, &slots, is_host);
+                send(stream, OP_ROOM_ROSTER, &roster_payload)?;
+                send(stream, OP_SLOT_STATE, &state_payload)?;
             }
             OP_LOBBY_EXIT_REQ => {
                 // 2001 = exit-game request from the lobby (51 B payload,
                 // send site 0x44482c). Answer 3001 (registered size 2);
                 // FUN_00444c00 case 0xBB9 ignores the body and runs
                 // FUN_00444b40 to leave the lobby/room screen.
+                if let Some(index) = current_room_index.take() {
+                    leave_room_member(state, common, index, client_id);
+                    is_host = false;
+                }
                 log::log(
                     "[GAME] >> lobby exit-game request (2001); sending 3001 \
                           (result=1)",
@@ -729,10 +1235,8 @@ fn run_session(
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
                 if let Some(index) = current_room_index.take() {
-                    rooms.lock().unwrap().remove(index);
-                    log::log(&format!(
-                        "[GAME] >> freed waiting-room index {index} (leave room)"
-                    ));
+                    leave_room_member(state, common, index, client_id);
+                    is_host = false;
                 }
                 log::log(&format!(
                     "[GAME] >> game/room exit request (2008, room_index={room_index}); \
@@ -813,6 +1317,14 @@ fn run_session(
                     &payload::hero_state(&hero_hashes, &hero_states),
                 )?;
             }
+            OP_GENERAL_CHAT => {
+                log::log(&format!(
+                    "[GAME] >> general chat (1017); broadcasting {} B payload to {} client(s)",
+                    packet.payload.len(),
+                    state.chat_clients.lock().unwrap().len()
+                ));
+                broadcast_general_chat(state, &packet.payload);
+            }
             OP_TEAM_CHAT => {
                 // 1021 = team chat, 50 B: [u16 channel][char name;17][char
                 // message;31]. Receive handler (case 0x3FD) mute-checks the
@@ -845,6 +1357,15 @@ fn run_session(
                     &payload::hero_state(&hero_hashes, &hero_states),
                 )?;
             }
+            OP_READY_REQ => {
+                let slot = slots.local_slot;
+                let new_ready = u8::from(slots.ready[slot] == 0);
+                slots.ready[slot] = new_ready;
+                log::log(&format!(
+                    "[GAME] >> ready request (1009): local slot={slot} -> ready={new_ready}; sending 1007/1008"
+                ));
+                send_room_refresh(stream, common, &room_info, &slots, is_host)?;
+            }
             OP_ROOM_LIST_REQ => {
                 // 1005 = room-list request: [u16 filter][u16 page] (0 = All,
                 // 1 = W.R.; page 0-based). Answer with 1006 -- the raw 510 B
@@ -865,12 +1386,12 @@ fn run_session(
                 // (each row keeps its real store index); unused/out-of-range
                 // rows are all-zero empty slots.
                 let (body, visible) = if filter == 1 {
-                    let waiting = rooms.lock().unwrap().waiting_rooms();
+                    let waiting = state.rooms.lock().unwrap().waiting_rooms();
                     let start = page as usize * WAITING_ROOM_ROWS_PER_PAGE as usize;
                     let visible = waiting.len().saturating_sub(start).min(10);
                     (payload::waiting_room_filtered_page(page, &waiting), visible)
                 } else {
-                    let rows = rooms.lock().unwrap().page(page);
+                    let rows = state.rooms.lock().unwrap().page(page);
                     let visible = rows.iter().filter(|row| row.is_some()).count();
                     (payload::waiting_room_page(page, &rows), visible)
                 };
@@ -1098,7 +1619,13 @@ fn run_session(
                             );
                             send(stream, OP_LOCAL_SLOT_LATCH, &0u16.to_le_bytes())?;
                             send(stream, OP_LOADING_COMPLETE, &0u16.to_le_bytes())?;
-                            broadcast_player_presence(stream, common, &room_info, &hero_hashes)?;
+                            broadcast_player_presence(
+                                stream,
+                                common,
+                                &room_info,
+                                &hero_hashes,
+                                &slots,
+                            )?;
                         }
                     }
                     other => log::log(&format!("[GAME]     1015 unknown sub={other}")),
@@ -1116,7 +1643,7 @@ fn run_session(
                 log::log(&format!(
                     "[GAME]     1011 gameplay-enter ack (word={word}); >> broadcasting player presence (1019+1008)"
                 ));
-                broadcast_player_presence(stream, common, &room_info, &hero_hashes)?;
+                broadcast_player_presence(stream, common, &room_info, &hero_hashes, &slots)?;
             }
             other => log::log(&format!("[GAME]     (unhandled opcode {other})")),
         }
@@ -1134,9 +1661,14 @@ pub fn run(args: Args) -> io::Result<()> {
 
     let listener = net::bind_listener(args.port, "GAME");
     let common = Arc::new(args.common);
-    let rooms = Arc::new(Mutex::new(WaitingRoomStore::new()));
+    let state = Arc::new(ServerState {
+        rooms: Mutex::new(WaitingRoomStore::new()),
+        room_members: Mutex::new(HashMap::new()),
+        chat_clients: Mutex::new(Vec::new()),
+        next_client_id: AtomicU64::new(1),
+    });
     let handler: net::listener::ConnectionHandler =
-        Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&common), Arc::clone(&rooms)));
+        Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&common), Arc::clone(&state)));
     net::listener::accept_loop(listener, "GAME", handler)
 }
 

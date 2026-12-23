@@ -199,6 +199,40 @@ pub const OP_RESULT_GO: u16 = 1070; // 0x42E
 
 // --- waiting-room roster ---------------------------------------------------
 
+/// Client -> server: general lobby chat message (name[17] + message at
+/// `+0x11`); server echoes the packet verbatim to every connected lobby
+/// client.
+pub const OP_GENERAL_CHAT: u16 = 1017; // 0x3F9
+
+/// Client -> server: change team request in waiting room.
+/// Payload: `u16` target team (0 = A, 1 = B).
+pub const OP_CHANGE_TEAM_REQ: u16 = 2012; // 0x7DC
+/// Server -> client: change team ack, 2 B `[result][reason]`.
+/// Failure reason 14 maps to `MSG_WAITROOM_TEAM_FULL`.
+pub const OP_CHANGE_TEAM_RES: u16 = 3012; // 0xBC4
+
+/// Client -> server: close/open waiting-room slot request.
+/// Payload: `u16` slot index, `u16` action (1 = close, 0 = open),
+/// `u16` reserved.
+pub const OP_CLOSE_SLOT_REQ: u16 = 2015; // 0x7DF
+/// Server -> client: close-slot ack, 2 B `[result][reason]`.
+pub const OP_CLOSE_SLOT_RES: u16 = 3015; // 0xBC7
+
+/// Client -> server: quick join request, 16 B:
+/// `+0` class-limit/no-restriction word, `+2`/`+4` rank range words,
+/// `+6` constant, `+10` nonce, `+14` mode byte, `+15` random-team byte.
+pub const OP_QUICK_JOIN_REQ: u16 = 2018; // 0x7E2
+/// Server -> client: quick join ack, 4 B `[result][reason][room_index u16]`.
+pub const OP_QUICK_JOIN_RES: u16 = 3018; // 0xBCA
+
+/// Client -> server: modify waiting-room details (host).
+/// Payload prefix matches `2006`: name at `+0x00`, password at `+0x1F`,
+/// rank words at `+0x2C`/`+0x2E`; patched client also appends nonce/zero
+/// padding through `+0x37`, mode at `+0x38`, random-team at `+0x39` (58 B).
+pub const OP_MODIFY_ROOM_REQ: u16 = 2040; // 0x7F8
+/// Server -> client: modify room ack, 2 B `[result][reason]`.
+pub const OP_MODIFY_ROOM_RES: u16 = 3040; // 0xBE0
+
 /// Server -> client: waiting-room roster block (973 B). Handler
 /// `FUN_00450B90` case `0x3EF` copies the raw payload verbatim to
 /// `app+0x74D7` (no flag byte). Confirmed answer to the client's `2006`
@@ -232,6 +266,9 @@ pub const OP_SLOT_STATE: u16 = 1008; // 0x3F0
 /// `SetCursor(NULL)`, `ShowCursor(FALSE)`. The 4 payload bytes are
 /// registered for buffer sizing only and never read.
 pub const OP_CURSOR_REFRESH: u16 = 1009; // 0x3F1
+/// Client -> server: ready/unready toggle request in waiting room (same
+/// opcode number as the server->client cursor refresh).
+pub const OP_READY_REQ: u16 = 1009; // 0x3F1
 /// Registered (91 bytes) but NO dispatch case exists in `FUN_004693E0` or
 /// `FUN_00436250`; it falls through to the generic dispatcher and is dropped.
 /// Sending it is a harmless no-op probe.
