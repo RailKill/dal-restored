@@ -9,6 +9,69 @@ pub const MAX_CHANNELS: usize = 10;
 /// Default guild name for test characters (matches config's `--room` default).
 pub const DEFAULT_GUILD_NAME: &str = "Test Guild";
 
+/// Dummy CRA balance written to the 3005 room block (u64 LE at `+0x47`).
+pub const DEFAULT_CRA: u64 = 123_456;
+/// Dummy Cash balance written to the 3005 room block (u32 LE at `+0x4f`).
+pub const DEFAULT_CASH: u32 = 5_000;
+
+/// `app+0x709a` guild membership status: 0 = no guild (MyInfo shows "-"),
+/// 2 = in guild (MyInfo shows the guild name from `app+0x7042`; guild chat
+/// also requires 2). Written from 3005 block `+0x5a` / 3028 payload `+6`.
+pub const GUILD_STATUS_IN_GUILD: u8 = 2;
+
+/// Card-inventory geometry in the 3005 room block: `app+0x709B` holds
+/// 5 pages x 9 slots x 8-byte entries (360 B). `app+0x7093` is the number
+/// of pages in use.
+pub const CARD_PAGES: usize = 5;
+pub const CARDS_PER_PAGE: usize = 9;
+pub const CARD_ENTRY_SIZE: usize = 8;
+
+/// Hero IDs for the original 20 visible heroes (`DATA_PACK.DRP` category-0
+/// unit records that survived the client's flag + display-name dedupe
+/// filters before the DATA_PACK patch). A card's `id / 100` selects the hero.
+/// The other 12 hero-info entries (Blade, Janus, Aiant, Bhaint, Illaroam,
+/// Bacchus, Arina, Jiyan, Grain, Red Furies, Glam, Golsagh) are exposed now
+/// too because `DATA_PACK.DRP` clears bit 30 and sets bit 31 on their primary
+/// unit records (see GAME.md §1c). All 32 heroes are default-owned, and the
+/// current mock still sends an empty card inventory.
+pub const HERO_IDS: [u32; 20] = [
+    10000330, // Stinger
+    10000430, // Dorothy
+    10000530, // Ajax
+    10000630, // Balohan
+    10000730, // Arca & Urmi
+    10001030, // Seira
+    10001330, // Lien
+    10001430, // Belerop
+    10001730, // Peiah
+    10001830, // Veron
+    10001930, // Bloondy
+    10002030, // Asiz
+    10002130, // Isabelle
+    10002430, // Zenna
+    10002530, // Terabellum
+    10002630, // Lorraine
+    10002730, // Lobelia
+    10002830, // Rostin
+    10002930, // Junas
+    10003030, // Ireine
+];
+
+/// Build one 8-byte hero-card inventory entry (3005 block `+0x5b + slot*8`):
+/// `+0` card id (`hero_id * 100 + level`), `+4` active/using byte (`1` is
+/// required for MyInfo/hero-select to treat the hero as owned), `+5` duration
+/// type (`3` = indestructible), `+6` u16 remaining value (must be nonzero;
+/// ignored by the UI for type 3). `level` is returned by `card_id % 100`.
+pub fn hero_card_entry(hero_id: u32, level: u8) -> [u8; CARD_ENTRY_SIZE] {
+    let card_id = hero_id * 100 + u32::from(level.min(99));
+    let mut entry = [0u8; CARD_ENTRY_SIZE];
+    entry[0..4].copy_from_slice(&card_id.to_le_bytes());
+    entry[4] = 0x01; // active/using
+    entry[5] = 0x03; // indestructible
+    entry[6..8].copy_from_slice(&1u16.to_le_bytes());
+    entry
+}
+
 /// One character-list entry (3002 record), per `FUN_0043A2E0` / GAME.md §3.
 #[derive(Debug, Clone)]
 pub struct Character {
@@ -96,13 +159,28 @@ pub fn room_row_table(rows: &[FriendRow]) -> Vec<u8> {
 ///   columns), so the room block must mirror the 3002 record.
 fn fill_room_block(block: &mut [u8], guild_name: &str, character: &Character) {
     write_ansi(block, 0x02, guild_name, 0x10);
-    write_ansi(block, 0x13, &character.name, 0x10);
+    // Character name occupies 28 chars + NUL (`+0x13..+0x2f`), mirroring
+    // the 3002 record stride before class at `+0x30`.
+    write_ansi(block, 0x13, &character.name, 0x1C);
     block[0x30..0x34].copy_from_slice(&u32::from(character.class).max(1).to_le_bytes());
     block[0x34..0x38].copy_from_slice(&character.rank_point.to_le_bytes());
     block[0x38..0x3A].copy_from_slice(&character.win.to_le_bytes());
     block[0x3A..0x3C].copy_from_slice(&character.loss.to_le_bytes());
     block[0x3C..0x3E].copy_from_slice(&character.dishonor_time.to_le_bytes());
     block[0x3E..0x40].copy_from_slice(&character.dishonor_point.to_le_bytes());
+}
+
+/// Fill the 3005-only tail of the 451-byte room block: CRA (u64 at `+0x47`),
+/// Cash (u32 at `+0x4f`), empty card inventory (`+0x53` pages = 0, 360 zero
+/// bytes at `+0x5b`) and guild status (`+0x5a` = 2 so MyInfo shows the guild).
+/// Seira and Arca & Urmi no longer need cards because DAL.run is patched to
+/// treat every hero as default-owned; the hero-card payload layout remains
+/// documented in `hero_card_entry` / `HERO_IDS` and `GAME.md`.
+fn fill_player_info_tail(block: &mut [u8]) {
+    block[0x47..0x4F].copy_from_slice(&DEFAULT_CRA.to_le_bytes());
+    block[0x4F..0x53].copy_from_slice(&DEFAULT_CASH.to_le_bytes());
+    block[0x53..0x55].copy_from_slice(&0u16.to_le_bytes());
+    block[0x5A] = GUILD_STATUS_IN_GUILD;
 }
 
 /// First 71 bytes of the 451-byte room/session block (`app+0x7040` region
@@ -135,6 +213,7 @@ pub fn game_exit_ack(guild_name: &str, character: &Character) -> Vec<u8> {
 pub fn player_info(guild_name: &str, character: &Character) -> Vec<u8> {
     let mut block = vec![0u8; 451];
     fill_room_block(&mut block, guild_name, character);
+    fill_player_info_tail(&mut block);
     let mut payload = vec![0x01, 0x00];
     payload.extend(block);
     payload
@@ -166,7 +245,11 @@ pub fn result_data(
     let mut payload = vec![0u8; 2 + PLAYER_INFO_BLOCK + 4 + 4 + SCORE_BLOCK + 4 + CARD_BLOCK];
     payload[0..2].copy_from_slice(&result_code.to_le_bytes());
     // Same mirrored character block as app+0x7040.
-    fill_room_block(&mut payload[2..2 + PLAYER_INFO_BLOCK], guild_name, character);
+    fill_room_block(
+        &mut payload[2..2 + PLAYER_INFO_BLOCK],
+        guild_name,
+        character,
+    );
     // app+0x7087 and app+0x708B stay zero.
     let card_offset = 2 + PLAYER_INFO_BLOCK + 4 + 4 + SCORE_BLOCK;
     payload[card_offset..card_offset + 4].copy_from_slice(&card_count.to_le_bytes());
@@ -175,14 +258,18 @@ pub fn result_data(
 
 /// Opcode-3028 (0xBD4) payload -- guild info update, handler `0x445305`.
 ///
-/// `payload[0]` success flag, `+2` dword -> `app+0x7095`, `+6` byte phase ->
-/// `app+0x709A` (0 lobby, 2 in-game), `+7` ANSI guild_name -> `app+0x7042`,
-/// `+0x18` dword -> `app+0x7087`.
-pub fn guild_update(guild_name: &str, phase: u8) -> Vec<u8> {
+/// `payload[0]` success flag, `+2` dword -> `app+0x7095`, `+6` byte guild
+/// status -> `app+0x709A` (0 = no guild, 2 = in guild; MyInfo shows the guild
+/// name only when 2), `+7` ANSI guild_name -> `app+0x7042`, `+0x18` dword ->
+/// `app+0x7087`.
+pub fn guild_update(guild_name: &str, guild_status: u8) -> Vec<u8> {
     let mut payload = vec![0u8; 0x1C];
     payload[0] = 0x01;
-    payload[6] = phase;
+    payload[6] = guild_status;
     write_ansi(&mut payload, 7, guild_name, 0x10);
+    // 3028 handler copies payload+0x18 into app+0x7087 and sign-extends it
+    // into app+0x708b (the 64-bit CRA pair). Keep the dummy CRA intact.
+    payload[0x18..0x1C].copy_from_slice(&(DEFAULT_CRA as u32).to_le_bytes());
     payload
 }
 
@@ -403,6 +490,10 @@ pub const DEFAULT_MAP_ID: u16 = 2;
 /// byte `+0`; the result-screen renderer and the join notifier both test for
 /// 2). Any other value renders the slot empty.
 pub const SLOT_OCCUPIED: u8 = 2;
+/// Occupancy byte value for a closed slot (`+0 = 1`; rendered as a closed
+/// slot rather than an open one). Used for roster slots beyond a map's
+/// maximum player count.
+pub const SLOT_CLOSED: u8 = 1;
 /// Byte length of one opcode-1007 roster block. `FUN_00450B90` case `0x3EF`
 /// copies `0xF3` dwords + 1 byte = 973 B to `app+0x74D7`.
 pub const ROSTER_BLOCK_LEN: usize = 973;
@@ -431,6 +522,26 @@ fn write_occupied_slot(out: &mut [u8], base: usize, team: u8) {
     out[base + 2] = SLOT_READY;
 }
 
+/// Write one closed slot-state entry at `base`: occupancy = 1, remaining
+/// bytes zero.
+fn write_closed_slot(out: &mut [u8], base: usize) {
+    out[base] = SLOT_CLOSED;
+}
+
+/// Team/faction byte for an occupied slot. The client's hero-select filter
+/// (`FUN_0043CF00` at `0x43CF7F..0x43CF90`) compares hero flag bit 28
+/// (`0x10000000`, Light) against the local slot's team byte at
+/// `app + slot*5 + 0x7515`, so PVM rooms must give every occupied slot the
+/// map faction byte (`camp` 0 = Darkness / 1 = Light). PVP rooms keep the
+/// slot-parity split (A/B).
+fn slot_team(index: usize, room: &RoomInfo) -> u8 {
+    if room.mode == 1 {
+        room.camp & 1
+    } else {
+        (index % 2) as u8
+    }
+}
+
 /// Waiting-room header carried by the opcode-1007 block (`+0x00..+0x3C`,
 /// 61 bytes), copied verbatim by `FUN_00450B90` case `0x3EF` to `app+0x74D7`.
 /// Ends cleanly at `app+0x7513`, right before the slot-state array.
@@ -446,12 +557,29 @@ pub struct RoomInfo {
     pub rank_lock_from: u16,
     /// `+0x32..+0x33` u16 LE: maximum rank allowed to join.
     pub rank_lock_to: u16,
+    /// `+0x34`: room game mode byte (`0` = Siege PVP, `1` = PVM, `2` = Tutorial).
+    /// Copied to `app+0x750b`; the client maps it to the map-list selector
+    /// `DAT_005D7B90+0xD34` (`0`/`1`; selects the `LOAD_MAP` / `PVM_MAP`
+    /// vector at `app+0x78a8 + mode*0x10`).
+    pub mode: u8,
     /// `+0x35..+0x37` u16 LE: map ID. Echoed as the
     /// u16 map_id in the 3010/3011 acks; must be nonzero for the 3010
     /// handler to proceed to hero selection.
     pub map_id: u16,
     /// `+0x37`: random-team flag (0 = off, 1 = on).
     pub is_random_team: bool,
+    /// `+0x38`: maximum number of occupied player slots for the selected map.
+    /// Read by `FUN_0046AC90` (signed byte at `app+0x750F`); the Start
+    /// validation rejects occupied totals above this with
+    /// `MSG_WAITROOM_MAP_LIMIT_ERROR`. Slots at indices >= this are sent as
+    /// closed (`occupancy = 1`).
+    pub max_players: u8,
+    /// `+0x39`: faction/camp selector read at `app+0x7510` and passed to
+    /// `FUN_00467540` (team-name label rendering): `0` = PVM Darkness (both
+    /// teams `Empire of the Darkness 1/2`), `1` = PVM Light (both teams
+    /// `Alliance of the Light 1/2`), `2` = PVP Darkness vs Light (no numeric
+    /// team suffix).
+    pub camp: u8,
     /// `+0x3A..+0x3B` u16 LE: time-limit option index.
     pub time_limit_index: u16,
     /// `+0x3C`: room lock flag (0 = editable, 1 = locked / not editable).
@@ -469,8 +597,11 @@ impl RoomInfo {
             password: String::new(),
             rank_lock_from: 0,
             rank_lock_to: 0,
+            mode: 0,
             map_id: DEFAULT_MAP_ID,
             is_random_team: false,
+            max_players: ROSTER_SLOTS as u8,
+            camp: 2,
             time_limit_index: 0,
             is_modifiable: false,
         }
@@ -485,8 +616,9 @@ impl RoomInfo {
 ///
 /// * `+0x00..+0x3C` 61-byte room header ([`RoomInfo`]): room_number u32,
 ///   room_name char[30] + NUL, room_password char[12] + NUL, rank-lock
-///   words, reserved [0], map_id, is_random_team, reserved [0,0],
-///   time_limit_index u16, is_modifiable.
+///   words, mode byte (`0`=Siege PVP, `1`=PVM), map_id, is_random_team,
+///   max_players byte (`+0x38`), camp byte (`+0x39`), time_limit_index u16,
+///   is_modifiable.
 /// * `+0x3D..+0x78` 12 x 5-byte slot state (same block opcode 1008 carries).
 /// * `+0x79` 12 x 0x47-byte player records ([`roster_record`]), each leading
 ///   with a host-flag u16 (record 0's at `+0x79` drives the row-0 Host badge)
@@ -502,23 +634,28 @@ pub fn roster_block(players: &[Character], is_host: bool, room: &RoomInfo) -> Ve
     write_ansi(&mut block, 0x23, &room.password, 12); // NUL at +0x2F stays 0
     block[0x30..0x32].copy_from_slice(&room.rank_lock_from.to_le_bytes());
     block[0x32..0x34].copy_from_slice(&room.rank_lock_to.to_le_bytes());
-    // +0x34 reserved.
+    block[0x34] = room.mode;
     block[0x35..0x37].copy_from_slice(&room.map_id.to_le_bytes());
     block[0x37] = u8::from(room.is_random_team);
-    // +0x38..+0x39 reserved zeros.
+    block[0x38] = room.max_players.min(ROSTER_SLOTS as u8);
+    block[0x39] = room.camp;
     block[0x3A..0x3C].copy_from_slice(&room.time_limit_index.to_le_bytes());
     block[0x3C] = u8::from(room.is_modifiable);
 
+    let max_players = (room.max_players as usize).min(ROSTER_SLOTS);
     for index in 0..ROSTER_SLOTS {
+        let slot = ROSTER_SLOT_OFFSET + index * SLOT_ENTRY_LEN;
+        if index >= max_players {
+            // Slots beyond the map's player cap are closed, not open.
+            write_closed_slot(&mut block, slot);
+            continue;
+        }
         let Some(character) = players.get(index) else {
             continue;
         };
-        // Slot state: occupied, teams alternating A/B by slot parity.
-        // Teams must stay balanced (6 vs 6 for 12 players) or the waiting
-        // room rejects game start with "The number of players in each base
-        // is not the same."
-        let slot = ROSTER_SLOT_OFFSET + index * SLOT_ENTRY_LEN;
-        write_occupied_slot(&mut block, slot, (index % 2) as u8);
+        // Slot state: PVM uses the map faction byte for every occupied slot
+        // (hero-select faction filter); PVP keeps alternating A/B parity.
+        write_occupied_slot(&mut block, slot, slot_team(index, room));
         // Player record; the 12 records fill the block exactly.
         let record = roster_record(character, is_host && index == 0);
         let offset = ROSTER_RECORD_OFFSET + index * 0x47;
@@ -539,13 +676,17 @@ pub fn roster_block(players: &[Character], is_host: bool, room: &RoomInfo) -> Ve
 /// refresh does not contradict the 1007 block it lands on top of.
 ///
 /// `players` are ALL room members (local player first), matching the 1007
-/// roster one-for-one: one slot entry per player record.
-pub fn slot_state(players: &[Character]) -> Vec<u8> {
+/// roster one-for-one: one slot entry per player record. Slots whose index
+/// is `>= room.max_players` are reported as closed (`occupancy = 1`).
+pub fn slot_state(players: &[Character], room: &RoomInfo) -> Vec<u8> {
     let mut state = vec![0u8; ROSTER_SLOTS * SLOT_ENTRY_LEN];
+    let max_players = (room.max_players as usize).min(ROSTER_SLOTS);
     for index in 0..ROSTER_SLOTS {
-        if players.get(index).is_some() {
-            let slot = index * SLOT_ENTRY_LEN;
-            write_occupied_slot(&mut state, slot, (index % 2) as u8);
+        let slot = index * SLOT_ENTRY_LEN;
+        if index >= max_players {
+            write_closed_slot(&mut state, slot);
+        } else if players.get(index).is_some() {
+            write_occupied_slot(&mut state, slot, slot_team(index, room));
         }
     }
     debug_assert_eq!(state.len(), ROSTER_SLOTS * SLOT_ENTRY_LEN);
@@ -707,7 +848,15 @@ pub fn gameplay_confirm() -> Vec<u8> {
     out
 }
 
-/// 1015 gameplay command 0x09 -- spawn a player hero entity (20 B).
+/// 1015 gameplay command 0x09 -- spawn a template entity (20 B).
+///
+/// Do not use this to spawn player heroes: player hero entities are created
+/// client-side during loading (`FUN_0044b780`) from the per-slot hero hashes
+/// in `1019`/`1020`. On PVM maps the loading screen resolves the PVM-variant
+/// resource and loads only its model (`resource+0x50`); spawning again with
+/// the canonical hero hash dereferences a null `resource+0x50` in
+/// `FUN_0049CEF0` (`0x49CF03`). Use this builder only for NPC/effect
+/// templates whose resource is loaded.
 ///
 /// Wire decoder `FUN_0048D4B0` case 0x09 -> `FUN_0048E150` queues event
 /// type 9; local handler `FUN_0045C800` takes the spawn branch when the
@@ -847,6 +996,45 @@ mod tests {
     }
 
     #[test]
+    fn player_info_populates_cra_cash_guild_status_and_empty_card_inventory() {
+        let c = Character::new("test");
+        let payload = player_info("Lobby", &c);
+        let block = &payload[2..];
+        assert_eq!(block.len(), 451);
+        // CRA u64 + Cash u32 at block +0x47 / +0x4f.
+        assert_eq!(
+            u64::from_le_bytes(block[0x47..0x4F].try_into().unwrap()),
+            DEFAULT_CRA
+        );
+        assert_eq!(
+            u32::from_le_bytes(block[0x4F..0x53].try_into().unwrap()),
+            DEFAULT_CASH
+        );
+        // Hero cards were removed from the player inventory.
+        let pages = u16::from_le_bytes(block[0x53..0x55].try_into().unwrap());
+        assert_eq!(pages, 0);
+        assert!(
+            block[0x5B..0x5B + CARD_PAGES * CARDS_PER_PAGE * CARD_ENTRY_SIZE]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        // Guild membership status must be 2 or MyInfo renders the guild as "-".
+        assert_eq!(block[0x5A], GUILD_STATUS_IN_GUILD);
+    }
+
+    #[test]
+    fn hero_card_entry_encoding_is_retained() {
+        let entry = hero_card_entry(10001030, 10);
+        assert_eq!(
+            u32::from_le_bytes(entry[0..4].try_into().unwrap()),
+            10001030 * 100 + 10
+        );
+        assert_eq!(entry[4], 1); // active/using
+        assert_eq!(entry[5], 3); // indestructible
+        assert_eq!(u16::from_le_bytes(entry[6..8].try_into().unwrap()), 1);
+    }
+
+    #[test]
     fn friend_list_update_is_flag_plus_16_rows() {
         let rows = vec![
             FriendRow {
@@ -932,8 +1120,8 @@ mod tests {
     }
 
     #[test]
-    fn guild_update_phase_and_name() {
-        let payload = guild_update("Special Guild", 2);
+    fn guild_update_status_and_name() {
+        let payload = guild_update("Special Guild", GUILD_STATUS_IN_GUILD);
         assert_eq!(payload.len(), 0x1C);
         assert_eq!(payload[0], 1);
         assert_eq!(payload[6], 2);
@@ -979,7 +1167,10 @@ mod tests {
             password: "pw".to_string(),
             rank_lock_from: 3,
             rank_lock_to: 9,
+            mode: 0,
             is_random_team: true,
+            max_players: ROSTER_SLOTS as u8,
+            camp: 2,
             time_limit_index: 2,
             is_modifiable: true,
             map_id: DEFAULT_MAP_ID,
@@ -996,9 +1187,11 @@ mod tests {
         assert_eq!(&block[0x30..0x32], &3u16.to_le_bytes()); // rank_lock_from
         assert_eq!(&block[0x32..0x34], &9u16.to_le_bytes()); // rank_lock_to
         assert_eq!(block[0x34], 0); // reserved
+        assert_eq!(block[0x34], 0); // mode = Siege PVP
         assert_eq!(&block[0x35..0x37], &DEFAULT_MAP_ID.to_le_bytes()); // map_id
         assert_eq!(block[0x37], 1); // is_random_team
-        assert!(block[0x38..0x3A].iter().all(|&b| b == 0)); // unknown_2
+        assert_eq!(block[0x38], ROSTER_SLOTS as u8); // max_players
+        assert_eq!(block[0x39], 2); // camp (PVP)
         assert_eq!(&block[0x3A..0x3C], &2u16.to_le_bytes()); // time_limit_index
         assert_eq!(block[0x3C], 1); // is_modifiable
 
@@ -1054,7 +1247,7 @@ mod tests {
         assert_eq!(block.len(), ROSTER_BLOCK_LEN);
         assert_eq!(block[ROSTER_SLOT_OFFSET], SLOT_OCCUPIED);
         assert_eq!(block[ROSTER_SLOT_OFFSET + 2], SLOT_READY);
-        // Slot 1..11 stay unoccupied (occupancy byte 0).
+        // Unused slots within the default 12-player cap stay open (0).
         assert_eq!(block[ROSTER_SLOT_OFFSET + 5], 0);
         assert_eq!(block[ROSTER_SLOT_OFFSET + 11 * 5], 0);
         // Default RoomInfo test values: room 1, editable, no random team.
@@ -1066,7 +1259,7 @@ mod tests {
     #[test]
     fn slot_state_is_60_bytes_matching_roster() {
         let players: Vec<Character> = (0..5).map(|i| Character::new(format!("P{i}"))).collect();
-        let state = slot_state(&players);
+        let state = slot_state(&players, &RoomInfo::new("R"));
         assert_eq!(state.len(), 60);
         assert_eq!(state[0], SLOT_OCCUPIED);
         assert_eq!(state[1], 0);
@@ -1078,6 +1271,49 @@ mod tests {
         // Slot 5 and beyond stay empty.
         assert_eq!(state[25], 0);
         assert_eq!(state[59], 0);
+    }
+
+    #[test]
+    fn roster_and_slot_state_close_slots_above_map_cap() {
+        let players: Vec<Character> = (0..6).map(|i| Character::new(format!("P{i}"))).collect();
+        let mut room = RoomInfo::new("PVM");
+        room.mode = 1;
+        room.map_id = 7;
+        room.max_players = 6;
+        room.camp = 1;
+        let block = roster_block(&players, true, &room);
+        assert_eq!(block[0x38], 6);
+        assert_eq!(block[0x39], 1);
+        assert_eq!(block[ROSTER_SLOT_OFFSET + 5 * SLOT_ENTRY_LEN], SLOT_OCCUPIED);
+        assert_eq!(block[ROSTER_SLOT_OFFSET + 6 * SLOT_ENTRY_LEN], SLOT_CLOSED);
+        assert_eq!(block[ROSTER_SLOT_OFFSET + 11 * SLOT_ENTRY_LEN], SLOT_CLOSED);
+        let state = slot_state(&players, &room);
+        assert_eq!(state[5 * SLOT_ENTRY_LEN], SLOT_OCCUPIED);
+        assert_eq!(state[6 * SLOT_ENTRY_LEN], SLOT_CLOSED);
+        assert_eq!(state[11 * SLOT_ENTRY_LEN], SLOT_CLOSED);
+    }
+
+    #[test]
+    fn pvm_slots_carry_map_faction_team_byte() {
+        let players: Vec<Character> = (0..12).map(|i| Character::new(format!("P{i}"))).collect();
+        let mut room = RoomInfo::new("PVM Light");
+        room.mode = 1;
+        room.map_id = 6;
+        room.camp = 1;
+        let block = roster_block(&players, true, &room);
+        let state = slot_state(&players, &room);
+        // Light: every occupied slot has team byte 1 so hero-select (team bit
+        // == (flags >> 28) & 1) offers Light-side heroes.
+        for index in 0..12 {
+            assert_eq!(block[ROSTER_SLOT_OFFSET + index * 5 + 1], 1);
+            assert_eq!(state[index * 5 + 1], 1);
+        }
+        // Darkness PVM uses team byte 0 for every occupied slot.
+        room.camp = 0;
+        let state = slot_state(&players, &room);
+        for index in 0..12 {
+            assert_eq!(state[index * 5 + 1], 0);
+        }
     }
 
     #[test]

@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use crate::config::CommonArgs;
 use crate::account::state::CharacterStore;
+use crate::config::CommonArgs;
 use crate::log;
 use crate::net;
 use crate::protocol::payload::{self, Character};

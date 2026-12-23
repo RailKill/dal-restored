@@ -29,14 +29,14 @@ use crate::protocol::payload;
 use crate::protocol::{
     OP_CHALLENGE, OP_CHAT_USER_LIST_REFRESH_REQ, OP_CHAT_USER_LIST_RES, OP_ENTER_LOBBY_RES,
     OP_GAME_ENTER_ACK, OP_GAME_EXIT_REQ, OP_GAME_EXIT_RES, OP_GAME_REDIRECT, OP_GAME_START_REQ,
-    OP_GAME_START_RES, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES, OP_HERO_SELECT_REQ,
+    OP_GAME_START_RES, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES, OP_HERO_SELECT_REQ,
     OP_HERO_SELECT_RES, OP_HERO_STATE, OP_KEY_EXCHANGE, OP_LOADING_COMPLETE, OP_LOAD_GAME,
     OP_LOBBY_EXIT_REQ, OP_LOBBY_EXIT_RES, OP_LOBBY_JOIN_REQ, OP_LOCAL_SLOT_LATCH,
     OP_MAP_SELECT_REQ, OP_MAP_SELECT_RES, OP_PLAYER_INFO, OP_RESULT_DATA, OP_RESULT_GO,
     OP_RESULT_REQ, OP_ROOM_CONTENT_REQ, OP_ROOM_CREATE_REQ, OP_ROOM_CREATE_RES, OP_ROOM_JOIN_REQ,
     OP_ROOM_JOIN_RES, OP_ROOM_LIST_REQ, OP_ROOM_MEMBER_LIST, OP_ROOM_ROSTER, OP_ROOM_ROW_TABLE,
-    OP_GUILD_UPDATE, OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT, OP_TUTORIAL_CANCEL,
-    OP_TUTORIAL_REQ, OP_WAITING_ROOM_LIST,
+    OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT, OP_TUTORIAL_CANCEL, OP_TUTORIAL_REQ,
+    OP_WAITING_ROOM_LIST,
 };
 use crate::random;
 use crate::util::{addr_string, hex};
@@ -198,17 +198,67 @@ fn ansi_field(buf: &[u8], offset: usize, max: usize) -> String {
     String::from_utf8_lossy(&rest[..end]).into_owned()
 }
 
+/// Default map id for a room mode (client map groups in `PACK/STRING.DRP`):
+/// mode 0 (Siege PVP) uses `--map-id` if it is a LOAD map key 1..=4, mode 1
+/// (PVM) uses key 5 (Battle of Sea Darkness; 6/7 also valid), mode 2
+/// (Tutorial) uses key 1000.
+fn default_map_for_mode(mode: u8, fallback: u16) -> u16 {
+    match mode {
+        1 => 5,
+        2 => 1000,
+        _ => {
+            if (1..=4).contains(&fallback) {
+                fallback
+            } else {
+                payload::DEFAULT_MAP_ID
+            }
+        }
+    }
+}
+
+/// Per-map waiting-room rules: `(max_players, camp)`.
+///
+/// The client reads both bytes from the 1007 room header (`+0x38` max
+/// players, `+0x39` camp). Max players is enforced by `FUN_0046AC90`; camp
+/// selects the team labels in `FUN_00467540` (0 = PVM Darkness, 1 = PVM
+/// Light, 2 = PVP Darkness vs Light). Map keys come from
+/// `client/PACK/STRING.DRP` (LOAD_MAP_1..2 = 1/2, PVM_MAP_1..3 = 5/6/7,
+/// TUTORIAL_MAP_1 = 1000). The Battle of SEA maps reuse the 12-slot PVP
+/// layout (6 per team); Road to the Kingdom has six explicit `Player 01..06`
+/// spawn markers, so it is capped at 6. Camp for Road to the Kingdom is a
+/// best-guess Light assignment (human escort mission); only the two
+/// Battle of SEA maps have explicit faction titles.
+fn map_rules(map_id: u16) -> (u8, u8) {
+    match map_id {
+        1 | 2 => (12, 2),  // First Blood / Bridgehead: PVP Dark vs Light
+        5 => (12, 0),     // Battle of SEA (Darkness): PVM Darkness
+        6 => (12, 1),     // Battle of SEA (Light): PVM Light
+        7 => (6, 1),      // Road to the Kingdom: 6 player spawn markers
+        1000 => (1, 0),   // Tutorial
+        _ => (12, 2),
+    }
+}
+
+/// Apply the selected map's `(max_players, camp)` bytes to a room header.
+fn apply_map_rules(room: &mut payload::RoomInfo, map_id: u16) {
+    let (max_players, camp) = map_rules(map_id);
+    room.max_players = max_players;
+    room.camp = camp;
+}
+
 /// Build the waiting-room roster for the 1007/1008 reply: the configured
-/// character (local player, record 0 / row 0) plus `ROSTER_SLOTS - 1` test
-/// players with varied class/rank/win/loss/guild so every record field is
-/// distinguishable on-screen. Class is kept 1-based (a 0 class crashes the
-/// client's title lookup). Roster records are guild-first (see
-/// `payload::roster_record`); each row's guild lines up with its own nickname.
-fn build_roster(common: &CommonArgs) -> Vec<payload::Character> {
+/// character (local player, record 0 / row 0) plus test players with varied
+/// class/rank/win/loss/guild up to the map's player cap. Class is kept
+/// 1-based (a 0 class crashes the client's title lookup). Roster records are
+/// guild-first (see `payload::roster_record`); each row's guild lines up with
+/// its own nickname.
+fn build_roster(common: &CommonArgs, max_players: u8) -> Vec<payload::Character> {
     let mut local = payload::Character::new(&common.character);
     local.guild_name = common.room.clone();
     let mut players = vec![local];
-    players.extend((1..payload::ROSTER_SLOTS).map(|index| {
+    let count = (max_players as usize)
+        .clamp(1, payload::ROSTER_SLOTS);
+    players.extend((1..count).map(|index| {
         let mut character = payload::Character::new(format!("Player {index:02}"));
         character.class = 1 + (index % 4) as u8;
         character.rank_point = 100 + index as u32 * 7;
@@ -225,12 +275,23 @@ fn build_roster(common: &CommonArgs) -> Vec<payload::Character> {
 /// occupied) plus 1008 slot-state built from the roster. The 1019 handler is
 /// gated on `app2+0x810 != 1`, so on the game screen 1008 (`FUN_00450B90`
 /// case `0x3F0`, copies to `app+0x7514`) carries the effective slot state.
-fn broadcast_player_presence(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
+fn broadcast_player_presence(
+    stream: &mut TcpStream,
+    common: &CommonArgs,
+    room: &payload::RoomInfo,
+    selected_hashes: &[u32; 12],
+) -> io::Result<()> {
     let mut hashes = [0u32; 12];
-    for hash in hashes.iter_mut() {
-        // Test hero hash (Balohan, from the payload::hero_state unit test).
-        // Any value >= 2 marks the slot occupied; 0 = empty, 1 = Random.
-        *hash = 0x5FC2_B39A;
+    for (index, hash) in hashes.iter_mut().enumerate() {
+        if index < room.max_players as usize {
+            // Keep the hero hash selected/assigned for this slot; fall back to
+            // Balohan (0x5FC2_B39A) when no real selection is available.
+            *hash = if selected_hashes[index] >= 2 {
+                selected_hashes[index]
+            } else {
+                0x5FC2_B39A
+            };
+        }
     }
     let states = [0u8; 12];
     send(
@@ -238,18 +299,22 @@ fn broadcast_player_presence(stream: &mut TcpStream, common: &CommonArgs) -> io:
         OP_HERO_STATE,
         &payload::hero_state(&hashes, &states),
     )?;
-    let roster = build_roster(common);
-    send(stream, OP_SLOT_STATE, &payload::slot_state(&roster))?;
-    log::log("[GAME]     >> broadcast 1019 hero-state (test hash x12) + 1008 slot-state (roster)");
+    let roster = build_roster(common, room.max_players);
+    send(
+        stream,
+        OP_SLOT_STATE,
+        &payload::slot_state(&roster, room),
+    )?;
+    log::log(&format!(
+        "[GAME]     >> broadcast 1019 hero-state ({} occupied slot(s)) + 1008 slot-state (roster, max {})",
+        room.max_players, room.max_players
+    ));
     Ok(())
 }
 
 fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
     let challenge = random::challenge();
-    log::log(&format!(
-        "[GAME] generated challenge = {}",
-        hex(&challenge)
-    ));
+    log::log(&format!("[GAME] generated challenge = {}", hex(&challenge)));
     let mut payload = Vec::with_capacity(16);
     payload.extend_from_slice(&challenge);
     payload.extend_from_slice(&[0u8; 12]);
@@ -261,6 +326,8 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
     // replace the other header fields (name/password/rank lock/random team).
     let mut map_id = common.map_id;
     let mut room_info = payload::RoomInfo::new(common.room.clone());
+    room_info.map_id = map_id;
+    apply_map_rules(&mut room_info, map_id);
     // Hero-selection state for the 1019 hero-state broadcast: 12 slot hero
     // hashes (u32 LE) + 12 per-slot state bytes. The local player is roster
     // record 0 (slot 0 / team A); the state bytes have no known reader in
@@ -285,10 +352,6 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
     // send it back so the client's wire decoder queues the local event that
     // hides the waiting dialog and sets `screen+8=1`.
     let mut gameplay_confirm_sent = false;
-    // One-shot allied-hero spawn latch: after the match-start confirm has
-    // been echoed and the next client gameplay command batch arrives, spawn
-    // the 11 fake-player heroes as entities indexed 1..11.
-    let mut allies_spawned = false;
     while let Some(packet) = net::read_packet(stream)? {
         log::log(&format!(
             "[GAME] <-- RECV opcode={} (0x{:X}) len={}",
@@ -393,16 +456,24 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                     *packet.payload.get(0x2E).unwrap_or(&0),
                     *packet.payload.get(0x2F).unwrap_or(&0),
                 ]);
+                let room_mode = *packet.payload.get(0x38).unwrap_or(&0);
                 let is_random_team = *packet.payload.get(0x39).unwrap_or(&0) != 0;
+                // Echo the selected room mode in 1007 header +0x34; the client
+                // cross-checks that byte against app+0x750b and uses it to pick
+                // the map-list group (0=Siege PVP, 1=PVM). Also choose a map id
+                // that exists in that mode's group.
+                map_id = default_map_for_mode(room_mode, common.map_id);
                 room_info = payload::RoomInfo::new(room_name.clone());
                 room_info.password = room_password;
                 room_info.rank_lock_from = rank_lock_from;
                 room_info.rank_lock_to = rank_lock_to;
+                room_info.mode = room_mode;
                 room_info.is_random_team = is_random_team;
                 room_info.map_id = map_id;
+                apply_map_rules(&mut room_info, map_id);
 
                 log::log(&format!(
-                    "[GAME] >> room-create request (name={room_name:?}); \
+                    "[GAME] >> room-create request (name={room_name:?}, mode={room_mode}); \
                           sending 3006 (room creation response) + 1007 + 1008"
                 ));
 
@@ -426,7 +497,7 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 // send(
                 //     stream,
                 //     OP_GUILD_UPDATE,
-                //     &payload::guild_update(&room_name, 0),
+                //     &payload::guild_update(&room_name, payload::GUILD_STATUS_IN_GUILD),
                 // )?;
 
                 // 1007 + 1008: confirmed answer to 2006 -- waiting-room roster
@@ -438,9 +509,9 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 // payload::roster_block. Sent right after the 3006 ack so the
                 // room page has a populated roster to render. The local player
                 // is record 0 and the host (is_host = true -> row-0 Host badge).
-                let roster = build_roster(common);
+                let roster = build_roster(common, room_info.max_players);
                 let roster_payload = payload::roster_block(&roster, true, &room_info);
-                let state_payload = payload::slot_state(&roster);
+                let state_payload = payload::slot_state(&roster, &room_info);
                 log::log(&format!(
                     "[GAME] >> sending 1007 (roster block {} B, {} player(s), \
                           room {:?}) + 1008 (slot state {} B)",
@@ -479,15 +550,18 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 send(
                     stream,
                     OP_GUILD_UPDATE,
-                    &payload::guild_update(&common.room, 0),
+                    &payload::guild_update(&common.room, payload::GUILD_STATUS_IN_GUILD),
                 )?;
 
-                let roster = build_roster(common);
                 room_info = payload::RoomInfo::new(common.room.clone());
                 room_info.is_modifiable = true;
+                room_info.mode = 0;
+                map_id = default_map_for_mode(0, common.map_id);
                 room_info.map_id = map_id;
+                apply_map_rules(&mut room_info, map_id);
+                let roster = build_roster(common, room_info.max_players);
                 let roster_payload = payload::roster_block(&roster, false, &room_info);
-                let state_payload = payload::slot_state(&roster);
+                let state_payload = payload::slot_state(&roster, &room_info);
                 send(stream, OP_ROOM_ROSTER, &roster_payload)?;
                 send(stream, OP_SLOT_STATE, &state_payload)?;
             }
@@ -519,25 +593,34 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 ]);
                 map_id = requested_map_id;
                 room_info.map_id = requested_map_id;
+                apply_map_rules(&mut room_info, requested_map_id);
                 log::log(&format!(
                     "[GAME] >> map-select request (2011, map_id={requested_map_id}); \
                           sending 3011 (result=1, map_id={requested_map_id}) + 1007/1008 \
                           (waiting-room refresh with new map)"
                 ));
-                send(stream, OP_MAP_SELECT_RES, &payload::map_ack(requested_map_id))?;
+                send(
+                    stream,
+                    OP_MAP_SELECT_RES,
+                    &payload::map_ack(requested_map_id),
+                )?;
                 // 3011 handler (FUN_0040CE70 case 0xBC3) sets app+0x750C and,
                 // when app+0x872C == 0, the refresh flag ctx+0x92C = 1. The
                 // following 1007 handler consumes that flag and calls
                 // FUN_0046A720 to redraw the room's map widget from the new
                 // header map_id (+0x35); re-send the full room state so the
                 // waiting room uses the selected map (and 2010 later echoes it).
-                let roster = build_roster(common);
+                let roster = build_roster(common, room_info.max_players);
                 send(
                     stream,
                     OP_ROOM_ROSTER,
                     &payload::roster_block(&roster, true, &room_info),
                 )?;
-                send(stream, OP_SLOT_STATE, &payload::slot_state(&roster))?;
+                send(
+                    stream,
+                    OP_SLOT_STATE,
+                    &payload::slot_state(&roster, &room_info),
+                )?;
             }
             OP_LOBBY_EXIT_REQ => {
                 // 2001 = exit-game request from the lobby (51 B payload,
@@ -599,10 +682,22 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                     *packet.payload.get(4).unwrap_or(&0),
                     *packet.payload.get(5).unwrap_or(&0),
                 ]);
-                hero_hashes[0] = hero;
+                // Populate every occupied slot with a valid hero hash. The
+                // client loading screen (FUN_0044b780) creates player hero
+                // entities for all slots whose app+0x6638+slot*0xB8 hash is
+                // nonzero, resolving the PVM-specific hero record and loading
+                // its model before gameplay. Leaving slots 1..11 at zero
+                // leaves their resources unloaded; a later 0x09 spawn with
+                // the canonical hero hash then dereferences a null
+                // resource+0x50 and crashes (FUN_0049CEF0).
+                let occupied = (room_info.max_players as usize).min(12);
+                for value in hero_hashes.iter_mut().take(occupied) {
+                    *value = hero;
+                }
                 log::log(&format!(
                     "[GAME] >> hero-select request (2016, team={team}, hero=0x{hero:X}); \
-                          sending 3016 (result=1) + 1019 (hero state, slot 0)"
+                          assigning hero hash to {occupied} occupied slot(s); \
+                          sending 3016 (result=1) + 1019 (hero state)"
                 ));
                 send(stream, OP_HERO_SELECT_RES, &payload::hero_select_ack())?;
                 send(
@@ -857,48 +952,14 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                             &payload::gameplay_command_batch_with_time(0, batch_time, &echo_cmds),
                         )?;
                     }
-                    // Spawn the 11 fake-player heroes once gameplay is live,
-                    // after the confirm batch (so the local hero exists).
-                    // Command 0x09 with dword+8 == 0 takes the entity-spawn
-                    // branch in FUN_0045C800; owner slot 1..11 + hero hash
-                    // template key + entity index 1..11.
-                    if gameplay_confirm_sent && !confirm && !allies_spawned {
-                        allies_spawned = true;
-                        let hero_hash = if hero_hashes[0] >= 2 {
-                            hero_hashes[0]
-                        } else {
-                            0x6EC1_9874
-                        };
-                        let positions: [(i16, i16); 11] = [
-                            (362, 311),
-                            (357, 331),
-                            (342, 347),
-                            (322, 353),
-                            (302, 347),
-                            (287, 331),
-                            (282, 311),
-                            (287, 291),
-                            (302, 275),
-                            (322, 269),
-                            (342, 275),
-                        ];
-                        let cmds: Vec<Vec<u8>> = positions
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(x, z))| {
-                                let slot = (i + 1) as u8;
-                                payload::gameplay_spawn_hero(slot, x, z, hero_hash, slot as u32)
-                            })
-                            .collect();
-                        log::log(&format!(
-                            "[GAME]     >> spawning 11 allied hero entities (owner slots 1..11, hero=0x{hero_hash:X}, entity indices 1..11) via 1015 command 0x09",
-                        ));
-                        send(
-                            stream,
-                            OP_STAGE_SYNC,
-                            &payload::gameplay_command_batch(0, &cmds),
-                        )?;
-                    }
+                    // Player heroes are created client-side during the
+                    // loading screen from the 1019/1020 hero-state hashes
+                    // (FUN_0044b780 creates entities for every slot whose
+                    // hash is nonzero). Do NOT spawn player entities again
+                    // with 1015 command 0x09: on PVM maps the canonical
+                    // hero hash resolves to a record whose model pointer
+                    // (+0x50) was never loaded (the loader resolved the PVM
+                    // variant instead), so FUN_0049CEF0 would fault.
                     continue;
                 }
                 let slot = g(0x04);
@@ -945,7 +1006,7 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                             );
                             send(stream, OP_LOCAL_SLOT_LATCH, &0u16.to_le_bytes())?;
                             send(stream, OP_LOADING_COMPLETE, &0u16.to_le_bytes())?;
-                            broadcast_player_presence(stream, common)?;
+                            broadcast_player_presence(stream, common, &room_info, &hero_hashes)?;
                         }
                     }
                     other => log::log(&format!("[GAME]     1015 unknown sub={other}")),
@@ -963,7 +1024,7 @@ fn run_session(stream: &mut TcpStream, common: &CommonArgs) -> io::Result<()> {
                 log::log(&format!(
                     "[GAME]     1011 gameplay-enter ack (word={word}); >> broadcasting player presence (1019+1008)"
                 ));
-                broadcast_player_presence(stream, common)?;
+                broadcast_player_presence(stream, common, &room_info, &hero_hashes)?;
             }
             other => log::log(&format!("[GAME]     (unhandled opcode {other})")),
         }

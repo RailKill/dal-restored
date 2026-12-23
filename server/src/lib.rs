@@ -10,8 +10,8 @@ pub mod protocol;
 pub mod random;
 pub mod util;
 
-pub mod config;
 pub mod account;
+pub mod config;
 pub mod game;
 pub mod login;
 pub mod patch;
