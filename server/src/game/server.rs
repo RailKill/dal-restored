@@ -53,6 +53,22 @@ const ROOM_UPDATE_DELAY: Duration = Duration::from_millis(100);
 /// room-join roster.
 const FRIEND_NAMES: [&str; 4] = ["fren 1", "FRIEND_TWO", "fRENz3", "baabaa4"];
 
+/// Verified hero hashes (2016 hero-list entry values) assigned to fake
+/// players so the client-side loader `FUN_0044b780` spawns a varied roster
+/// instead of 11 clones of the local player's pick. See GAME.md §3 for the
+/// full verified set; any value >= 2 resolves in the category-0 unit map.
+const FAKE_HERO_HASHES: [u32; 9] = [
+    0x5FC2_B39A, // Balohan
+    0x6314_B5B9, // Bloondy
+    0x69AB_34F8, // Asiz
+    0x6EC1_9874, // Isabelle
+    0x7C35_17C9, // Veron
+    0x6681_D35A, // Stinger
+    0x7C38_FA89, // Zenna
+    0x6F3D_AFC3, // Belerop
+    0x7C34_2EC4, // Lien
+];
+
 /// Demo rows seeded into the in-memory 1006 waiting-room store (lobby
 /// "Waiting Room" panel). One page = 10 rows; status 1 = waiting, 2 = playing,
 /// 0 = empty. Exercises the rank-range display (row 1), the lock badge
@@ -622,8 +638,11 @@ fn broadcast_player_presence(
     slots: &RoomSlots,
 ) -> io::Result<()> {
     let mut hashes = [0u32; 12];
+    let max_players = (room.max_players as usize).min(payload::ROSTER_SLOTS);
+    let mut occupied = 0usize;
     for (index, hash) in hashes.iter_mut().enumerate() {
-        if index < room.max_players as usize {
+        if slots.occupied(index, max_players) {
+            occupied += 1;
             // Keep the hero hash selected/assigned for this slot; fall back to
             // Balohan (0x5FC2_B39A) when no real selection is available.
             *hash = if selected_hashes[index] >= 2 {
@@ -642,8 +661,7 @@ fn broadcast_player_presence(
     let (_, state) = build_room_payloads(common, room, slots, false);
     send(stream, OP_SLOT_STATE, &state)?;
     log::log(&format!(
-        "[GAME]     >> broadcast 1019 hero-state ({} occupied slot(s)) + 1008 slot-state (roster, max {})",
-        room.max_players, room.max_players
+        "[GAME]     >> broadcast 1019 hero-state ({occupied} occupied slot(s)) + 1008 slot-state (roster, max {max_players})"
     ));
     Ok(())
 }
@@ -684,6 +702,9 @@ fn run_session(
     // `app2+0x804` gameplay latch; sending 12 leaves it 0 and blocks the
     // ready handshake.
     let mut entered = false;
+    // One-shot loading entry pair (1023 local-slot latch + 1012 game
+    // entry), sent in response to the client's 1011 enter-ack.
+    let mut entry_pair_sent = false;
     // One-shot gameplay-ready broadcast latch: fired on the client's first
     // gameplay-screen 1015 command batch (the `0x14` slot-ready packet),
     // after the loading pump is gone.
@@ -775,6 +796,14 @@ fn run_session(
                 )?;
             }
             OP_ROOM_CREATE_REQ => {
+                // New game on this connection: clear per-game latches so a
+                // second game (leave room -> create again) does not inherit
+                // the previous game's entered/entry_pair_sent state.
+                entered = false;
+                entry_pair_sent = false;
+                gameplay_ready_sent = false;
+                gameplay_confirm_sent = false;
+                hero_hashes = [0u32; 12];
                 // "New Room" dialog Accept, built at 0x44680F (validation at
                 // 0x446600). Payload layout (58 B):
                 //   [0x00] room name     (NUL-terminated ANSI, <= 30 chars)
@@ -892,6 +921,12 @@ fn run_session(
                 send(stream, OP_SLOT_STATE, &state_payload)?;
             }
             OP_ROOM_JOIN_REQ => {
+                // New game on this connection: clear per-game latches.
+                entered = false;
+                entry_pair_sent = false;
+                gameplay_ready_sent = false;
+                gameplay_confirm_sent = false;
+                hero_hashes = [0u32; 12];
                 // 2007 = room join request (joining an existing room from the
                 // waiting-room list). UNVERIFIED PROBE: the payload layout is
                 // not reversed yet -- the recv hexdump above is the ground
@@ -956,7 +991,7 @@ fn run_session(
                 ]) as u8;
                 let max_players = (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
                 let team_capacity = (max_players / 2).max(1);
-                let current = slots.teams[0];
+                let current = slots.teams[slots.local_slot];
                 let res = if target > 1 {
                     log::log(&format!(
                         "[GAME] >> change-team request invalid target={target}"
@@ -1041,6 +1076,12 @@ fn run_session(
                 }
             }
             OP_QUICK_JOIN_REQ => {
+                // New game on this connection: clear per-game latches.
+                entered = false;
+                entry_pair_sent = false;
+                gameplay_ready_sent = false;
+                gameplay_confirm_sent = false;
+                hero_hashes = [0u32; 12];
                 let requested_mode = *packet.payload.get(14).unwrap_or(&0);
                 let waiting = state.rooms.lock().unwrap().waiting_rooms();
                 let candidates: Vec<(u16, payload::WaitingRoomRow)> = waiting
@@ -1157,6 +1198,15 @@ fn run_session(
                 send_room_refresh(stream, common, &room_info, &slots, is_host)?;
             }
             OP_GAME_START_REQ => {
+                // A fresh game start: clear the per-game loading/gameplay
+                // latches (the game connection is reused across games, so
+                // stale latches from a previous game would swallow this
+                // game's 1011 entry-ack and leave it stuck on loading).
+                entered = false;
+                entry_pair_sent = false;
+                gameplay_ready_sent = false;
+                gameplay_confirm_sent = false;
+                hero_hashes = [0u32; 12];
                 // 2010 = game start request (4 B payload), sent by the room-page
                 // sender FUN_00467910 when the room-created flag (app2+0x804)
                 // is set and mode != -1. USER-VERIFIED: the answer is 3010 and
@@ -1275,22 +1325,29 @@ fn run_session(
                     *packet.payload.get(4).unwrap_or(&0),
                     *packet.payload.get(5).unwrap_or(&0),
                 ]);
-                // Populate every occupied slot with a valid hero hash. The
-                // client loading screen (FUN_0044b780) creates player hero
-                // entities for all slots whose app+0x6638+slot*0xB8 hash is
-                // nonzero, resolving the PVM-specific hero record and loading
-                // its model before gameplay. Leaving slots 1..11 at zero
-                // leaves their resources unloaded; a later 0x09 spawn with
-                // the canonical hero hash then dereferences a null
-                // resource+0x50 and crashes (FUN_0049CEF0).
+                // Assign each occupied slot its own hero hash so the client's
+                // loading-screen loader (FUN_0044b780, which runs after the
+                // map-load chain FUN_004ad8a0 succeeds) spawns a varied roster
+                // at the correct team spawn points. Closed/vacated slots get
+                // hash 0 so no phantom hero is created there. Random (hash 1)
+                // has no unit-map record, so resolve it to a real hero.
                 let occupied = (room_info.max_players as usize).min(12);
-                for value in hero_hashes.iter_mut().take(occupied) {
-                    *value = hero;
+                let local_hero = if hero >= 2 { hero } else { 0x5FC2_B39A };
+                let mut occupied_count = 0usize;
+                for index in 0..occupied {
+                    hero_hashes[index] = if slots.occupied(index, occupied) {
+                        occupied_count += 1;
+                        FAKE_HERO_HASHES[index % FAKE_HERO_HASHES.len()]
+                    } else {
+                        0
+                    };
                 }
+                hero_hashes[slots.local_slot] = local_hero;
                 log::log(&format!(
                     "[GAME] >> hero-select request (2016, team={team}, hero=0x{hero:X}); \
-                          assigning hero hash to {occupied} occupied slot(s); \
-                          sending 3016 (result=1) + 1019 (hero state)"
+                          assigning distinct hero hashes to {occupied_count} occupied slot(s) (local slot {}); \
+                          sending 3016 (result=1) + 1019 (hero state)",
+                    slots.local_slot
                 ));
                 send(stream, OP_HERO_SELECT_RES, &payload::hero_select_ack())?;
                 send(
@@ -1522,6 +1579,7 @@ fn run_session(
                         *packet.payload.get(6).unwrap_or(&0),
                         *packet.payload.get(7).unwrap_or(&0),
                     ]);
+                    let local_slot_byte = slots.local_slot as u8;
                     log::log(&format!(
                         "[GAME]     1015 gameplay command batch: slot={sender_slot}, count={count}, commands={types:?}"
                     ));
@@ -1535,7 +1593,7 @@ fn run_session(
                         send(
                             stream,
                             OP_STAGE_SYNC,
-                            &payload::gameplay_command_batch(0, &cmds),
+                            &payload::gameplay_command_batch(local_slot_byte, &cmds),
                         )?;
                     }
                     if confirm && !gameplay_confirm_sent {
@@ -1546,7 +1604,10 @@ fn run_session(
                         send(
                             stream,
                             OP_STAGE_SYNC,
-                            &payload::gameplay_command_batch(0, &[payload::gameplay_confirm()]),
+                            &payload::gameplay_command_batch(
+                                local_slot_byte,
+                                &[payload::gameplay_confirm()],
+                            ),
                         )?;
                     }
                     // In network mode the client sends its gameplay action
@@ -1562,28 +1623,43 @@ fn run_session(
                         send(
                             stream,
                             OP_STAGE_SYNC,
-                            &payload::gameplay_command_batch_with_time(0, batch_time, &echo_cmds),
+                            &payload::gameplay_command_batch_with_time(
+                                local_slot_byte,
+                                batch_time,
+                                &echo_cmds,
+                            ),
                         )?;
                     }
-                    // Player heroes are created client-side during the
-                    // loading screen from the 1019/1020 hero-state hashes
-                    // (FUN_0044b780 creates entities for every slot whose
-                    // hash is nonzero). Do NOT spawn player entities again
-                    // with 1015 command 0x09: on PVM maps the canonical
-                    // hero hash resolves to a record whose model pointer
-                    // (+0x50) was never loaded (the loader resolved the PVM
-                    // variant instead), so FUN_0049CEF0 would fault.
+                    // Player heroes are created client-side on the loading
+                    // screen by FUN_0044b780 (one entity per nonzero slot
+                    // hero hash from the 1019/1020 hero-state block), once
+                    // the map-load chain FUN_004ad8a0 succeeds. Against the
+                    // mock the maps are local, so this runs naturally and
+                    // the heroes spawn at their correct team positions. Do
+                    // NOT spawn player entities again with 1015 command
+                    // 0x09: that duplicates them beside the local player
+                    // (and on PVM maps the canonical hash resolves to a
+                    // record whose model pointer (+0x50) was never loaded,
+                    // so FUN_0049CEF0 faults). 0x09 stays for NPC/effect
+                    // templates only.
                     continue;
                 }
                 let slot = g(0x04);
                 match sub {
                     0 => {
+                        let max_players =
+                            (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                        let occupied_slots: Vec<u32> = (0..payload::ROSTER_SLOTS)
+                            .filter(|&i| slots.occupied(i, max_players))
+                            .map(|i| i as u32)
+                            .collect();
                         log::log(&format!(
-                            "[GAME]     1015 sub0 handshake (slot={slot}, a={}, b={}); >> replying sub0 load-complete for all 12 slots",
+                            "[GAME]     1015 sub0 handshake (slot={slot}, a={}, b={}); >> replying sub0 load-complete for {} occupied slot(s) {occupied_slots:?}",
                             g(0x0C),
-                            g(0x10)
+                            g(0x10),
+                            occupied_slots.len()
                         ));
-                        for done in 0..12u32 {
+                        for done in occupied_slots {
                             send(stream, OP_STAGE_SYNC, &payload::load_slot_done(done, 1, 1))?;
                         }
                     }
@@ -1601,49 +1677,63 @@ fn run_session(
                             *packet.payload.get(0x0A).unwrap_or(&0),
                             *packet.payload.get(0x0B).unwrap_or(&0),
                         ]);
+                        let max_players =
+                            (room_info.max_players as usize).min(payload::ROSTER_SLOTS);
+                        let occupied_slots: Vec<u32> = (0..payload::ROSTER_SLOTS)
+                            .filter(|&i| slots.occupied(i, max_players))
+                            .map(|i| i as u32)
+                            .collect();
                         log::log(&format!(
-                            "[GAME]     1015 sub2 progress slot={slot} value={value}; >> echoing sub2 for all 12 slots"
+                            "[GAME]     1015 sub2 progress slot={slot} value={value}; >> echoing sub2 for {} occupied slot(s) {occupied_slots:?}",
+                            occupied_slots.len()
                         ));
-                        for echo in 0..12u32 {
+                        for echo in occupied_slots {
                             send(stream, OP_STAGE_SYNC, &payload::load_progress(echo, value))?;
                         }
-                        // End-of-loading: the client never transitions by
-                        // itself, so once its reported progress is complete,
-                        // fire the entry pair once. 1023's u16 must equal the
-                        // local slot (0) so the client sets `app2+0x804=1`;
-                        // 1012 word=0 sets loading-screen state 3.
+                        // Loading sync complete: the client's bottom-bar ramp
+                        // can report value >= 100.0 before its loading tick
+                        // finishes spawning heroes, so this must NOT trigger
+                        // the 1023/1012 entry pair (an early 1012 lets the tick
+                        // later overwrite screen state back to 4 and stall).
+                        // Just mark the gate so gameplay 1015 batches are
+                        // recognised; the entry pair is sent in response to
+                        // the 1011 ack, which the loading tick emits only
+                        // after the whole load/spawn chain succeeds.
                         if !entered && value >= 100.0 {
                             entered = true;
                             log::log(
-                                "[GAME]     >> loading complete: >> 1023 word=0 (local-slot latch) + 1012 word=0 (game entry)",
+                                "[GAME]     1015 sub2 progress reached 100 (waiting for 1011 enter-ack before sending 1023+1012)",
                             );
-                            send(stream, OP_LOCAL_SLOT_LATCH, &0u16.to_le_bytes())?;
-                            send(stream, OP_LOADING_COMPLETE, &0u16.to_le_bytes())?;
-                            broadcast_player_presence(
-                                stream,
-                                common,
-                                &room_info,
-                                &hero_hashes,
-                                &slots,
-                            )?;
                         }
                     }
                     other => log::log(&format!("[GAME]     1015 unknown sub={other}")),
                 }
             }
             OP_GAME_ENTER_ACK => {
-                // 1011: client gameplay-enter ack (2 B word), sent right after
-                // it processes 1012. The loading pump ignores replies once
-                // screen state >= 3; push presence again so any still-live
-                // state machine sees all slots occupied.
+                // 1011: client loading-enter ack (2 B word), sent from the
+                // loading tick only AFTER the full loading chain succeeds
+                // (map load, hero spawn FUN_0044b780, etc.). The tick then
+                // sets the loading screen state to 4, so this is the right
+                // moment to send the entry pair: 1023 with word = LOCAL slot
+                // (`app2+0xcc`, nonzero after a team switch -> sets
+                // `app2+0x804=1`) then 1012 word=0 (screen state 3 -> fade ->
+                // gameplay screen). Presence is pushed first while the
+                // loading pump is still on state 4.
                 let word = u16::from_le_bytes([
                     *packet.payload.first().unwrap_or(&0),
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
-                log::log(&format!(
-                    "[GAME]     1011 gameplay-enter ack (word={word}); >> broadcasting player presence (1019+1008)"
-                ));
-                broadcast_player_presence(stream, common, &room_info, &hero_hashes, &slots)?;
+                entered = true;
+                if !entry_pair_sent {
+                    entry_pair_sent = true;
+                    let local_slot = slots.local_slot as u16;
+                    log::log(&format!(
+                        "[GAME]     1011 enter ack (word={word}); >> presence (1019+1008) + 1023 word={local_slot} (local-slot latch) + 1012 word=0 (game entry)"
+                    ));
+                    broadcast_player_presence(stream, common, &room_info, &hero_hashes, &slots)?;
+                    send(stream, OP_LOCAL_SLOT_LATCH, &local_slot.to_le_bytes())?;
+                    send(stream, OP_LOADING_COMPLETE, &0u16.to_le_bytes())?;
+                }
             }
             other => log::log(&format!("[GAME]     (unhandled opcode {other})")),
         }
