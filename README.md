@@ -50,5 +50,5 @@ cargo test -p dal-servers
 ```
 
 Client binary edits go in `xtask/src/patch.rs` (never hand-edit `client/DAL.run`
-or `client/DALPatch.run`). See `GAME.md`, `LAUNCHER.md`, and `SERVER.md` for
+or `client/DALPatch.run`). See `GAME.md`, `PATCHER.md`, and `SERVER.md` for
 technical notes, and `launcher/END_USER_README.txt` for end-user instructions.

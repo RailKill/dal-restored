@@ -5,7 +5,7 @@
 * **Current `PACK\DATA_PACK.DRP` (MD5 `f02a3aad46f1d160ae2ce4a1ff5cd913`, SHA-256 `cee6155fe621cbfdb2e6e69cb771a0b37a2d1e76d6ecc9644961e7dfd228de90`):** 12 hidden hero unit-record flags patched — bit 30 cleared and bit 31 set (default-owned) — see §1c; trailing MD5 checksum updated.
 
 
-`DAL.run` is launched by `DALPatch.run` with argument `"go"`. Without patches, loading `XTrap\XTrapVa.dll` / `XPva00.dll` failures or XTrap thread timeouts cause silent windowless exits via `TerminateProcess`. See `LAUNCHER.md` for launcher-side details.
+`DAL.run` is launched by `DALPatch.run` with argument `"go"`. Without patches, loading `XTrap\XTrapVa.dll` / `XPva00.dll` failures or XTrap thread timeouts cause silent windowless exits via `TerminateProcess`. See `PATCHER.md` for launcher-side details.
 
 ---
 
@@ -53,7 +53,7 @@
 
 
 
-### Launcher Interaction (`LAUNCHER.md`)
+### Launcher Interaction (`PATCHER.md`)
 
 * `DAL.exe` invokes `CreateProcess("DALPatch.run")`, which jumps to `0x0040AA6B` → `CreateProcessA("DAL.run", "go", …)`, bypassing launcher security checks and allowing startup without `XPva00.dll` (missing `XPva00.dll` unpatched triggers `"The game security module update has failed [%08X:%08X]"` at file offset `0x5019D`).
 
@@ -305,7 +305,7 @@ The nickname screen's delete flow was previously undocumented. Verified from `FU
 
 `DAL.run` reads all client-side TCP ports from the `[INFO]` section of `DUEL.INI`; each key falls back to its original hardcoded default when missing. The client still only accepts IPv4 literals (`inet_addr`), and ports for world/game are not carried in `1003`/`1004`, so all peers must agree on the port values.
 
-* **Keys:** `LOGIN_PORT` (default `10000`), `WORLD_PORT` (default `10001`), `GAME_PORT` (default `10003`), `PATCH_PORT` (default `10002`; read by `DALPatch.run`, see `LAUNCHER.md`).
+* **Keys:** `LOGIN_PORT` (default `10000`), `WORLD_PORT` (default `10001`), `GAME_PORT` (default `10003`), `PATCH_PORT` (default `10002`; read by `DALPatch.run`, see `PATCHER.md`).
 * **Call-site patches:** four 5-byte `mov ecx, imm32` instructions (port passed in `ECX` to `FUN_0041c950`) become `call rel32` to per-port stubs:
   * `0x004487BA` (file offset `0x47BBA`) login → `0x005EF0C1`
   * `0x0046B6BE` (file offset `0x6AABE`) world → `0x005EF0CF`

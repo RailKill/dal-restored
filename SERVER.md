@@ -89,7 +89,7 @@ Commands:
   * **Host Local Server**: writes `client/DUEL.INI` with `LOGIN_SERVER = 127.0.0.1` + chosen ports, switches the same window to a **hosting view** (status line with LAN IP/ports/mode, live read-only log pane, **Open dalctl Console**, **Allow LAN Through Firewall**, **Close**), and starts a worker thread. The worker spawns `server/dalctl.exe up --headless --persist 0|1 --login-port/--world-port/--game-port/--patch-port ... --ip <lan-ip> --channel-ips <lan-ip> --with-patch --game-dir <client>` with piped stdout/stderr (tee'd to the dialog log and `logs/server.log`, cwd `data/`). With persistence enabled it passes `--db-url <root>/data/dal.sqlite`. It waits for all four ports, launches `client/DAL.exe` (cwd `client/`), and ties lifetime to the client with a Windows Job Object (`KILL_ON_JOB_CLOSE`). When `DAL.run` exits or the patcher closes without starting it, the worker sends admin `shutdown` to all three admin ports (kick connected players), terminates the job, and the dialog returns to the host/join form (window stays open).
   * **Open dalctl Console**: spawns `server/dalctl.exe attach --login 127.0.0.1:11000 --world 127.0.0.1:11001 --game 127.0.0.1:11003` in a new console window for the full TUI (live logs, Tab-target admin commands, history). Only one attach console may run at a time; closing it does not stop the servers.
   * **Join LAN Server**: accepts an IPv4 literal or hostname, resolves it to IPv4 in the launcher (the client only accepts `inet_addr` literals), preflights TCP to the host's patch + login ports, writes `DUEL.INI`, closes the dialog, and launches the client without local servers.
-  * **Advanced ports**: `LOGIN_PORT` 10000, `WORLD_PORT` 10001, `GAME_PORT` 10003, `PATCH_PORT` 10002 (see `GAME.md` §1h and `LAUNCHER.md`).
+  * **Advanced ports**: `LOGIN_PORT` 10000, `WORLD_PORT` 10001, `GAME_PORT` 10003, `PATCH_PORT` 10002 (see `GAME.md` §1h and `PATCHER.md`).
   * **Allow LAN Through Firewall**: re-launches itself elevated (`--firewall-helper <root>`) and runs `netsh advfirewall` add rules for `patch_server.exe`, `dal_all.exe`, `login_server.exe`, `world_server.exe`, `game_server.exe` (inbound, private+domain profiles, program-scoped).
   * **Close / window X while hosting**: asks for confirmation, sends admin `shutdown` to kick all clients, terminates the job (including the local game client), and exits. If hosting already stopped, the window closes immediately.
   * Current release is plaintext (pre-TLS); the dialog shows a warning when persistence is relevant.
@@ -99,7 +99,7 @@ Commands:
 
 ## Release build & packaging (`xtask`)
 
-The repo is a Cargo workspace (`server`, `launcher`, `xtask`) with `.cargo/config.toml` setting the target directory to `server/target`. Client binaries are reproduced from pristine originals in `tools/pristine/` by the patch pipeline in `xtask` (see `GAME.md` §1h and `LAUNCHER.md`).
+The repo is a Cargo workspace (`server`, `launcher`, `xtask`) with `.cargo/config.toml` setting the target directory to `server/target`. Client binaries are reproduced from pristine originals in `tools/pristine/` by the patch pipeline in `xtask` (see `GAME.md` §1h and `PATCHER.md`).
 
 ```
 cargo xtask patch            # regenerate client/DAL.run + client/DALPatch.run from pristine
