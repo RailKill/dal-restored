@@ -7,9 +7,11 @@
 //! token (stored hashed), send 3000 success and 1003 carrying the token in its
 //! unused prefix plus the world server IP at +0x23.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use serde_json::{json, Value};
@@ -67,15 +69,30 @@ struct LoginState {
     persist: bool,
     ip: String,
     debug_protocol: bool,
+    connections: Mutex<HashMap<u64, Arc<Mutex<TcpStream>>>>,
+    next_conn_id: AtomicU64,
 }
 
-fn handle(stream: TcpStream, addr: SocketAddr, state: Arc<LoginState>) {
+fn handle(mut stream: TcpStream, addr: SocketAddr, state: Arc<LoginState>) {
     log::set_thread_service("login");
-    let mut stream = stream;
     log::log(&format!("[login] connection from {}", addr_string(addr)));
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let shared = match stream.try_clone() {
+        Ok(clone) => Arc::new(Mutex::new(clone)),
+        Err(err) => {
+            log::log(&format!("[login] !! socket clone failed: {err}"));
+            return;
+        }
+    };
+    state
+        .connections
+        .lock()
+        .unwrap()
+        .insert(conn_id, Arc::clone(&shared));
     if let Err(err) = run_session(&mut stream, &state) {
         log::log(&format!("[login] connection error: {err}"));
     }
+    state.connections.lock().unwrap().remove(&conn_id);
     log::log(&format!(
         "[login] connection from {} closed",
         addr_string(addr)
@@ -248,6 +265,22 @@ fn admin_handler(state: Arc<LoginState>) -> AdminHandler {
     Arc::new(move |req: &Value| {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
+            "shutdown" | "kick_all" => {
+                let streams: Vec<Arc<Mutex<TcpStream>>> = {
+                    let mut connections = state.connections.lock().unwrap();
+                    connections.drain().map(|(_, stream)| stream).collect()
+                };
+                let count = streams.len();
+                for stream in &streams {
+                    if let Ok(guard) = stream.try_lock() {
+                        let _ = guard.shutdown(Shutdown::Both);
+                    }
+                }
+                log::log(&format!(
+                    "[login] admin shutdown: closed {count} connection(s)"
+                ));
+                Ok(json!({"shutdown": true, "connections": count}))
+            }
             "status" => Ok(json!({
                 "service": "login",
                 "persist": state.persist,
@@ -255,7 +288,11 @@ fn admin_handler(state: Arc<LoginState>) -> AdminHandler {
                 "ip": state.ip,
             })),
             "create_user" => {
-                let username = req.get("username").and_then(Value::as_str).unwrap_or("").trim();
+                let username = req
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let password = req.get("password").and_then(Value::as_str).unwrap_or("");
                 if username.is_empty() || password.is_empty() {
                     return Err("username and password are required".into());
@@ -307,7 +344,9 @@ fn admin_handler(state: Arc<LoginState>) -> AdminHandler {
                 let accounts = state.storage.list_accounts().map_err(|e| e.to_string())?;
                 let list: Vec<Value> = accounts
                     .into_iter()
-                    .map(|a| json!({"id": a.id, "username": a.username, "created_at": a.created_at}))
+                    .map(
+                        |a| json!({"id": a.id, "username": a.username, "created_at": a.created_at}),
+                    )
                     .collect();
                 Ok(json!({"users": list}))
             }
@@ -331,6 +370,8 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         persist: args.storage.persist,
         ip: args.common.ip.clone(),
         debug_protocol: args.common.debug_protocol,
+        connections: Mutex::new(HashMap::new()),
+        next_conn_id: AtomicU64::new(1),
     });
     admin::start(
         "login",

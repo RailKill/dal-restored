@@ -5,3 +5,9 @@ client/XTrap/
 **.py
 **.dmp
 FILELIST.DAT
+
+/target/
+/dist/
+/logs/
+/data/
+/launcher.log

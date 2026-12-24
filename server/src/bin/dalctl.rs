@@ -92,10 +92,16 @@ struct UpArgs {
     admin_game_port: u16,
     #[arg(long, env = "ADMIN_TOKEN")]
     admin_token: Option<String>,
+    /// IP advertised to clients for the world/game servers (1003/1004 payloads).
+    #[arg(long)]
+    ip: Option<String>,
+    /// Game-server IP(s) advertised in the 1004 channel rows (comma-separated).
+    #[arg(long)]
+    channel_ips: Option<String>,
     /// Also spawn patch_server (requires --game-dir).
     #[arg(long)]
     with_patch: bool,
-    #[arg(long, default_value_t = 80)]
+    #[arg(long, default_value_t = 10002)]
     patch_port: u16,
     #[arg(long)]
     game_dir: Option<PathBuf>,
@@ -155,15 +161,14 @@ fn selection_range(
     }
 }
 
-fn extract_selection(
-    lines: &[String],
-    anchor: (usize, usize),
-    cursor: (usize, usize),
-) -> String {
+fn extract_selection(lines: &[String], anchor: (usize, usize), cursor: (usize, usize)) -> String {
     let (start, end) = selection_range(anchor, cursor);
     let mut out = String::new();
     for row in start.0..=end.0.min(lines.len().saturating_sub(1)) {
-        let chars: Vec<char> = lines.get(row).map(|s| s.chars().collect()).unwrap_or_default();
+        let chars: Vec<char> = lines
+            .get(row)
+            .map(|s| s.chars().collect())
+            .unwrap_or_default();
         let from = if row == start.0 { start.1 } else { 0 }.min(chars.len());
         let to = if row == end.0 {
             end.1.saturating_add(1)
@@ -285,10 +290,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 enum UiEvent {
-    Log {
-        server: String,
-        line: String,
-    },
+    Log { server: String, line: String },
     Response(String),
 }
 
@@ -421,6 +423,14 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             a.push("--admin-token".to_string());
             a.push(token.clone());
         }
+        if let Some(ip) = &args.ip {
+            a.push("--ip".to_string());
+            a.push(ip.clone());
+        }
+        if let Some(channel_ips) = &args.channel_ips {
+            a.push("--channel-ips".to_string());
+            a.push(channel_ips.clone());
+        }
         a
     };
 
@@ -471,6 +481,15 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             all_args.push("--admin-token".to_string());
             all_args.push(token.clone());
         }
+        if let Some(ip) = &args.ip {
+            all_args.push("--ip".to_string());
+            all_args.push(ip.clone());
+            all_args.push("--channel-ips".to_string());
+            all_args.push(args.channel_ips.clone().unwrap_or_else(|| ip.clone()));
+        } else if let Some(channel_ips) = &args.channel_ips {
+            all_args.push("--channel-ips".to_string());
+            all_args.push(channel_ips.clone());
+        }
         spawn_server("all", "dal_all", all_args, tx.clone(), &mut children)?;
     }
     if args.with_patch {
@@ -502,7 +521,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
     };
 
     if args.headless {
-        run_headless(rx, &mut children)
+        run_headless(rx, &mut children, &endpoints)
     } else {
         thread::sleep(Duration::from_millis(350));
         run_tui(rx, endpoints, Some(children))
@@ -546,7 +565,22 @@ fn run_attach(endpoints: EndpointArgs) -> io::Result<()> {
     run_tui(rx, endpoints, None)
 }
 
-fn run_headless(rx: Receiver<UiEvent>, children: &mut Vec<Child>) -> io::Result<()> {
+fn graceful_shutdown_children(endpoints: &EndpointArgs) {
+    // Ask every service to disconnect its clients cleanly before the
+    // supervisor terminates the child processes. `dal_all` exposes all three
+    // admin ports in one process; the extra calls fail harmlessly once it exits.
+    for addr in [&endpoints.login, &endpoints.world, &endpoints.game] {
+        let client = AdminClient::new(addr.clone(), endpoints.token.clone());
+        let _ = client.command(json!({"cmd": "shutdown"}));
+    }
+    thread::sleep(Duration::from_millis(150));
+}
+
+fn run_headless(
+    rx: Receiver<UiEvent>,
+    children: &mut Vec<Child>,
+    endpoints: &EndpointArgs,
+) -> io::Result<()> {
     loop {
         while let Ok(event) = rx.recv_timeout(Duration::from_millis(100)) {
             if let UiEvent::Log { server, line } = event {
@@ -555,6 +589,7 @@ fn run_headless(rx: Receiver<UiEvent>, children: &mut Vec<Child>) -> io::Result<
         }
         if STOP.load(Ordering::SeqCst) {
             println!(">> stopping all server processes...");
+            graceful_shutdown_children(endpoints);
             for child in children.iter_mut() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -636,7 +671,9 @@ fn build_request(server: &str, input: &str) -> Result<(String, Value), String> {
                 req["character"] = json!(character);
             }
         }
-        ("world", "list_characters") | ("world", "create_character") | ("world", "delete_character") => {
+        ("world", "list_characters")
+        | ("world", "create_character")
+        | ("world", "delete_character") => {
             if parts.len() < 2 {
                 return Err(format!("usage: world {cmd} <username> [name]"));
             }
@@ -776,7 +813,11 @@ fn styled_log_line(log: &LogLine, width: usize) -> String {
         .map(|t| format!("{DIM}[{t}]{RESET} "))
         .unwrap_or_default();
     let prefix_len = visible_len(&prefix) + 1;
-    let ts_len = log.timestamp.as_ref().map(|t| t.chars().count() + 3).unwrap_or(0);
+    let ts_len = log
+        .timestamp
+        .as_ref()
+        .map(|t| t.chars().count() + 3)
+        .unwrap_or(0);
     let avail = width.saturating_sub(prefix_len + ts_len).max(1);
     let msg = truncate_chars(&log.message, avail);
     let msg_color = if log.message.contains("!!")
@@ -961,8 +1002,8 @@ fn run_tui(
                                     let m = l.metrics;
                                     if m.log_rows > 0 {
                                         let row = (mouse.row as usize).min(m.log_rows - 1);
-                                        let col = (mouse.column as usize)
-                                            .min(m.cols.saturating_sub(2));
+                                        let col =
+                                            (mouse.column as usize).min(m.cols.saturating_sub(2));
                                         selection_cursor = Some((row, col));
                                         dirty = true;
                                     }
@@ -976,7 +1017,8 @@ fn run_tui(
                                     (layout.as_ref(), selection_anchor, selection_cursor)
                                 {
                                     if anchor != cursor {
-                                        let text = extract_selection(&l.visible_lines, anchor, cursor);
+                                        let text =
+                                            extract_selection(&l.visible_lines, anchor, cursor);
                                         if !text.is_empty() {
                                             let copied = text.chars().count();
                                             match copy_to_clipboard(&text) {
@@ -1009,9 +1051,7 @@ fn run_tui(
                             continue;
                         }
                         match key.code {
-                            KeyCode::Char('c')
-                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 return Ok(());
                             }
                             KeyCode::Esc => return Ok(()),
@@ -1082,9 +1122,7 @@ fn run_tui(
                                                 Err(err) => serde_json::to_string(
                                                     &json!({"ok": false, "error": err.to_string()}),
                                                 )
-                                                .unwrap_or_else(|_| {
-                                                    "{\"ok\":false}".to_string()
-                                                }),
+                                                .unwrap_or_else(|_| "{\"ok\":false}".to_string()),
                                             };
                                             let _ = ui_tx.send(UiEvent::Response(msg));
                                         });
@@ -1166,6 +1204,7 @@ fn run_tui(
         terminal::LeaveAlternateScreen
     );
     if let Some(children) = children.as_mut() {
+        graceful_shutdown_children(&endpoints);
         for child in children.iter_mut() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1284,7 +1323,11 @@ fn draw_tui(
     queue!(stdout, cursor::Hide)?;
     // Logs pane.
     for row in 0..log_rows {
-        queue!(stdout, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
+        queue!(
+            stdout,
+            MoveTo(0, row as u16),
+            Clear(ClearType::UntilNewLine)
+        )?;
         let idx = window_start + row;
         let has_log = idx < window_end && idx < total_logs;
         let plain = if has_log {
@@ -1337,7 +1380,11 @@ fn draw_tui(
     // Command output pane.
     for offset in 0..output_h {
         let row = output_start + offset;
-        queue!(stdout, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
+        queue!(
+            stdout,
+            MoveTo(0, row as u16),
+            Clear(ClearType::UntilNewLine)
+        )?;
         let text = rendered_output.get(offset).cloned().unwrap_or_default();
         let avail = cols.saturating_sub(9);
         let text = truncate_chars(&text, avail);

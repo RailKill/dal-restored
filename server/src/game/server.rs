@@ -157,7 +157,10 @@ impl Room {
                 return;
             }
         }
-        let next = self.slots.iter().find_map(|s| s.as_ref().map(|m| m.client_id));
+        let next = self
+            .slots
+            .iter()
+            .find_map(|s| s.as_ref().map(|m| m.client_id));
         self.host_client = next;
         self.info.host_slot = next
             .and_then(|id| self.slot_of(id))
@@ -310,9 +313,9 @@ impl WaitingRoomStore {
             .iter()
             .enumerate()
             .filter_map(|(index, room)| {
-                room.as_ref().filter(|r| listed_on_wr_tab(&r.waiting_row())).map(|r| {
-                    (index as u16, r.waiting_row())
-                })
+                room.as_ref()
+                    .filter(|r| listed_on_wr_tab(&r.waiting_row()))
+                    .map(|r| (index as u16, r.waiting_row()))
             })
             .collect()
     }
@@ -321,9 +324,7 @@ impl WaitingRoomStore {
         self.rooms
             .iter()
             .enumerate()
-            .filter_map(|(index, room)| {
-                room.as_ref().map(|r| (index as u16, r.waiting_row()))
-            })
+            .filter_map(|(index, room)| room.as_ref().map(|r| (index as u16, r.waiting_row())))
             .collect()
     }
 
@@ -472,7 +473,13 @@ fn broadcast_room(state: &ServerState, room_index: u16, exclude: Option<u64>) {
     }
 }
 
-fn broadcast_to_room(state: &ServerState, room_index: u16, opcode: u16, body: &[u8], exclude: Option<u64>) {
+fn broadcast_to_room(
+    state: &ServerState,
+    room_index: u16,
+    opcode: u16,
+    body: &[u8],
+    exclude: Option<u64>,
+) {
     let members: Vec<u64> = {
         let rooms = state.rooms.lock().unwrap();
         rooms
@@ -522,7 +529,9 @@ fn leave_room(state: &ServerState, client_id: u64, room_index: u16) {
     if !remove_room {
         broadcast_room(state, room_index, None);
     } else {
-        log::log(&format!("[game] >> room {room_index} removed: last player left"));
+        log::log(&format!(
+            "[game] >> room {room_index} removed: last player left"
+        ));
     }
 }
 
@@ -553,11 +562,7 @@ fn handle(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
             .rooms
             .iter()
             .enumerate()
-            .find(|(_, room)| {
-                room.as_ref()
-                    .and_then(|r| r.slot_of(client_id))
-                    .is_some()
-            })
+            .find(|(_, room)| room.as_ref().and_then(|r| r.slot_of(client_id)).is_some())
             .map(|(i, _)| i as u16)
     };
     if let Some(index) = room_index {
@@ -609,7 +614,6 @@ impl GameSession {
             .and_then(|r| r.slot_of(self.client_id))
             .unwrap_or(0)
     }
-
 
     fn current_room_occupied(&self) -> Vec<usize> {
         let Some(index) = self.room_index else {
@@ -715,10 +719,7 @@ fn run_session(
                 return Ok(());
             }
             let hash = auth::token_hash_hex(&kex.token);
-            let Some(mut session) = state
-                .storage
-                .get_session(&hash)
-                .map_err(io::Error::other)?
+            let Some(mut session) = state.storage.get_session(&hash).map_err(io::Error::other)?
             else {
                 log::log("[game] !! unknown session token");
                 send_shared(write_stream, OP_ENTER_LOBBY_RES, &[0, 0, 0, 0])?;
@@ -786,7 +787,11 @@ fn run_session(
     };
 
     let result = (|| -> io::Result<()> {
-        send_shared(write_stream, OP_ROOM_ROW_TABLE, &payload::empty_room_row_table())?;
+        send_shared(
+            write_stream,
+            OP_ROOM_ROW_TABLE,
+            &payload::empty_room_row_table(),
+        )?;
         std::thread::sleep(ENTER_DELAY);
         send_shared(write_stream, OP_ENTER_LOBBY_RES, &[0x01, 0x00, 0x00, 0x00])?;
         run_lobby(&mut stream, &mut session)
@@ -816,7 +821,13 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let character = select_character(session, &requested_name);
                 let wire = character.to_wire();
                 session.character = Some(character.clone());
-                if let Some(entry) = session.state.clients.lock().unwrap().get_mut(&session.client_id) {
+                if let Some(entry) = session
+                    .state
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .get_mut(&session.client_id)
+                {
                     entry.character_name = character.name.clone();
                 }
                 log::log(&format!(
@@ -917,7 +928,11 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     let res = [1u8, 0, (room_index & 0xff) as u8, (room_index >> 8) as u8];
                     session.send(OP_ROOM_JOIN_RES, &res)?;
                     let guild = character.guild_name.clone();
-                    let status = if guild.is_empty() { 0 } else { payload::GUILD_STATUS_IN_GUILD };
+                    let status = if guild.is_empty() {
+                        0
+                    } else {
+                        payload::GUILD_STATUS_IN_GUILD
+                    };
                     session.send(OP_GUILD_UPDATE, &payload::guild_update(&guild, status))?;
                     broadcast_room(&session.state, room_index, Some(session.client_id));
                     let (roster, state_payload) = {
@@ -981,7 +996,11 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         let res = [1u8, 0, (room_index & 0xff) as u8, (room_index >> 8) as u8];
                         session.send(OP_QUICK_JOIN_RES, &res)?;
                         let guild = character.guild_name.clone();
-                        let status = if guild.is_empty() { 0 } else { payload::GUILD_STATUS_IN_GUILD };
+                        let status = if guild.is_empty() {
+                            0
+                        } else {
+                            payload::GUILD_STATUS_IN_GUILD
+                        };
                         session.send(OP_GUILD_UPDATE, &payload::guild_update(&guild, status))?;
                         broadcast_room(&session.state, room_index, None);
                         log::log(&format!(
@@ -1126,7 +1145,8 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         }
                         let changed = room.info.mode != old_mode;
                         if changed {
-                            let map_id = default_map_for_mode(room.info.mode, session.state.common.map_id);
+                            let map_id =
+                                default_map_for_mode(room.info.mode, session.state.common.map_id);
                             room.info.map_id = map_id;
                             apply_map_rules(&mut room.info, map_id);
                         }
@@ -1277,14 +1297,19 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 ]);
                 let Some(local_slot) = ({
                     let rooms = session.state.rooms.lock().unwrap();
-                    rooms.get(room_index).and_then(|r| r.slot_of(session.client_id))
+                    rooms
+                        .get(room_index)
+                        .and_then(|r| r.slot_of(session.client_id))
                 }) else {
                     session.send(OP_HERO_SELECT_RES, &[0, 1])?;
                     continue;
                 };
                 let local_team = {
                     let rooms = session.state.rooms.lock().unwrap();
-                    rooms.get(room_index).map(|r| r.teams[local_slot] & 1).unwrap_or(0)
+                    rooms
+                        .get(room_index)
+                        .map(|r| r.teams[local_slot] & 1)
+                        .unwrap_or(0)
                 };
                 let local_pick = if hero >= 2 { Some(hero) } else { None };
                 let mut used: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
@@ -1321,7 +1346,10 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         resolved[index] = existing_hashes[index];
                         let team = {
                             let rooms = session.state.rooms.lock().unwrap();
-                            rooms.get(room_index).map(|r| r.teams[index] & 1).unwrap_or(0)
+                            rooms
+                                .get(room_index)
+                                .map(|r| r.teams[index] & 1)
+                                .unwrap_or(0)
                         };
                         if !used[team as usize].contains(&existing_hashes[index]) {
                             used[team as usize].push(existing_hashes[index]);
@@ -1334,7 +1362,10 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     }
                     let team = {
                         let rooms = session.state.rooms.lock().unwrap();
-                        rooms.get(room_index).map(|r| r.teams[index] & 1).unwrap_or(0)
+                        rooms
+                            .get(room_index)
+                            .map(|r| r.teams[index] & 1)
+                            .unwrap_or(0)
                     };
                     let pool = payload::hero_pool_for_team(team);
                     let seed = rnd[team as usize] as usize + index * 7;
@@ -1380,7 +1411,13 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             }
             OP_TEAM_CHAT => {
                 if let Some(room_index) = session.room_index {
-                    broadcast_to_room(&session.state, room_index, OP_TEAM_CHAT, &packet.payload, None);
+                    broadcast_to_room(
+                        &session.state,
+                        room_index,
+                        OP_TEAM_CHAT,
+                        &packet.payload,
+                        None,
+                    );
                 } else {
                     session.send(OP_TEAM_CHAT, &packet.payload)?;
                 }
@@ -1431,9 +1468,9 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let names = connected_character_names(&session.state);
                 session.send(OP_CHAT_USER_LIST_RES, &payload::chat_user_list(1, &names))?;
             }
-            OP_TUTORIAL_CANCEL => log::log(
-                "[game] >> tutorial-cancel notice (27); client persists it itself",
-            ),
+            OP_TUTORIAL_CANCEL => {
+                log::log("[game] >> tutorial-cancel notice (27); client persists it itself")
+            }
             OP_TUTORIAL_REQ => log::log("[game] >> tutorial-start request (1067)"),
             OP_RESULT_REQ => {
                 let character = session.selected_character().to_wire();
@@ -1625,10 +1662,7 @@ fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()
         }
         if confirm && !session.gameplay_confirm_sent {
             session.gameplay_confirm_sent = true;
-            let batch = payload::gameplay_command_batch(
-                local_slot,
-                &[payload::gameplay_confirm()],
-            );
+            let batch = payload::gameplay_command_batch(local_slot, &[payload::gameplay_confirm()]);
             if let Some(room_index) = session.room_index {
                 broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &batch, None);
             } else {
@@ -1636,9 +1670,16 @@ fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()
             }
         }
         if !echo_cmds.is_empty() {
-            let batch = payload::gameplay_command_batch_with_time(local_slot, batch_time, &echo_cmds);
+            let batch =
+                payload::gameplay_command_batch_with_time(local_slot, batch_time, &echo_cmds);
             if let Some(room_index) = session.room_index {
-                broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &batch, Some(session.client_id));
+                broadcast_to_room(
+                    &session.state,
+                    room_index,
+                    OP_STAGE_SYNC,
+                    &batch,
+                    Some(session.client_id),
+                );
             }
             session.send(OP_STAGE_SYNC, &batch)?;
         }
@@ -1680,6 +1721,20 @@ fn admin_handler(state: Arc<ServerState>) -> AdminHandler {
     Arc::new(move |req: &Value| {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
+            "shutdown" | "kick_all" => {
+                let streams: Vec<Arc<Mutex<TcpStream>>> = {
+                    let clients = state.clients.lock().unwrap();
+                    clients.values().map(|c| Arc::clone(&c.stream)).collect()
+                };
+                let count = streams.len();
+                for stream in &streams {
+                    if let Ok(guard) = stream.try_lock() {
+                        let _ = guard.shutdown(Shutdown::Both);
+                    }
+                }
+                log::log(&format!("[game] admin shutdown: kicked {count} client(s)"));
+                Ok(json!({"shutdown": true, "kicked": count}))
+            }
             "status" => Ok(json!({
                 "service": "game",
                 "backend": state.storage.backend_name(),
@@ -1727,7 +1782,9 @@ fn admin_handler(state: Arc<ServerState>) -> AdminHandler {
                     return Err("player not connected".into());
                 };
                 let _ = stream.lock().unwrap().shutdown(Shutdown::Both);
-                log::log(&format!("[game] admin kicked client {client_id} ({target})"));
+                log::log(&format!(
+                    "[game] admin kicked client {client_id} ({target})"
+                ));
                 Ok(json!({"kicked": true, "client_id": client_id, "target": target}))
             }
             "broadcast" => {

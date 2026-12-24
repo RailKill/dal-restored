@@ -1,7 +1,7 @@
 @echo off
 REM Run all DAL servers under the dalctl supervisor with aggregated logs.
 REM
-REM   run_all_developer_test.bat                 uses patch:80 login:10000 world:10001 game:10003
+REM   run_all_developer_test.bat                 uses patch:10002 login:10000 world:10001 game:10003
 REM   set PATCH_PORT=8080 ^&^& run_all_developer_test.bat
 REM   set PERSIST=1 ^&^& set DB_URL=dal.sqlite ^&^& run_all_developer_test.bat
 REM   set HEADLESS=1 ^&^& run_all_developer_test.bat   plain log aggregation (no TUI)
@@ -11,7 +11,7 @@ REM line (login/world/game commands, e.g. `login create_user alice secret`).
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-if "%PATCH_PORT%"=="" set PATCH_PORT=80
+if "%PATCH_PORT%"=="" set PATCH_PORT=10002
 if "%LOGIN_PORT%"=="" set LOGIN_PORT=10000
 if "%WORLD_PORT%"=="" set WORLD_PORT=10001
 if "%GAME_PORT%"==""  set GAME_PORT=10003

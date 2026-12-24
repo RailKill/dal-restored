@@ -1,7 +1,7 @@
 # DAL.run — Reverse Engineering Notes
 
 * **Binary:** `DAL.run` (32-bit PE, image base `0x00400000`, ~1.9 MB)
-* **Current `DAL.run` (MD5 `96f96194d08e61c43040c45909977712`, SHA-256 `f51fd8c320de11e5fd50513319eba663ddb5cb5f3e960ebfdc83490a87f64a8b`):** XTrap init bypass + two `TerminateProcess` NOPs in XTrap threads + hero card-requirement bypass (see §1c) + New Room, Quick Join and Modify Room mode buttons enabled (see §1d/§1e) + 1003/2009 session-token handoff patch (see §1g).
+* **Current `DAL.run` (MD5 `30bf13b2ad027890f927b7ab4ce9246f`, SHA-256 `bf94a8ab71e21e48e3fbf6213f6802788b601060619775ce4987326ecf405e8d`):** XTrap init bypass + two `TerminateProcess` NOPs in XTrap threads + hero card-requirement bypass (see §1c) + New Room, Quick Join and Modify Room mode buttons enabled (see §1d/§1e) + 1003/2009 session-token handoff patch (see §1g) + configurable ports read from `DUEL.INI` (see §1h). Pristine binary is tracked at `tools/pristine/DAL.run` (SHA-256 `d8b554b8673d996b4a1b7fd4d408233f1f51846b62df47ee36929754387581b0`); all active patches are applied reproducibly by `xtask/src/patch.rs` (`cargo xtask patch`).
 * **Current `PACK\DATA_PACK.DRP` (MD5 `f02a3aad46f1d160ae2ce4a1ff5cd913`, SHA-256 `cee6155fe621cbfdb2e6e69cb771a0b37a2d1e76d6ecc9644961e7dfd228de90`):** 12 hidden hero unit-record flags patched — bit 30 cleared and bit 31 set (default-owned) — see §1c; trailing MD5 checksum updated.
 
 
@@ -301,6 +301,24 @@ The nickname screen's delete flow was previously undocumented. Verified from `FU
 
 ---
 
+## 1h. Configurable Ports Patch (`DUEL.INI`)
+
+`DAL.run` reads all client-side TCP ports from the `[INFO]` section of `DUEL.INI`; each key falls back to its original hardcoded default when missing. The client still only accepts IPv4 literals (`inet_addr`), and ports for world/game are not carried in `1003`/`1004`, so all peers must agree on the port values.
+
+* **Keys:** `LOGIN_PORT` (default `10000`), `WORLD_PORT` (default `10001`), `GAME_PORT` (default `10003`), `PATCH_PORT` (default `10002`; read by `DALPatch.run`, see `LAUNCHER.md`).
+* **Call-site patches:** four 5-byte `mov ecx, imm32` instructions (port passed in `ECX` to `FUN_0041c950`) become `call rel32` to per-port stubs:
+  * `0x004487BA` (file offset `0x47BBA`) login → `0x005EF0C1`
+  * `0x0046B6BE` (file offset `0x6AABE`) world → `0x005EF0CF`
+  * `0x00437675` (file offset `0x36A75`) world → `0x005EF0CF`
+  * `0x0043797B` (file offset `0x36D7B`) game → `0x005EF0DD`
+* **New `.cave` section:** appended at RVA `0x1EF000` (VA `0x5EF000`, file offset `0x1DD400`, 0x1000 bytes, RWX); PE `NumberOfSections` 4→5, `SizeOfImage` `0x1EF000`→`0x1F0000`, `SizeOfInitializedData` `0x84600`→`0x85600`. Contains:
+  * `ensure_init` (`0x5EF000`): one-time lazy parser. `cmp byte [init_flag],0` → `pushad` → three `GetPrivateProfileStringA` calls via IAT `0x569098` (`INFO` / `LOGIN_PORT` | `WORLD_PORT` | `GAME_PORT` / defaults `"10000"` | `"10001"` | `"10003"`, 16-byte buffer) → decimal parse helper (`0x5EF0A7`, returns in `EAX`) → stores `port_login` (`0x5EF0EC`), `port_world` (`0x5EF0F0`), `port_game` (`0x5EF0F4`) → sets `init_flag` (`0x5EF0EB`) → `popad` → `ret`. Preserves all caller registers (call sites keep the IP pointer in `EAX`).
+  * Stubs (`0x5EF0C1` login, `0x5EF0CF` world, `0x5EF0DD` game): `pushfd; call ensure_init; popfd; mov ecx, [port_global]; ret` (flags/registers preserved).
+  * Strings/globals/buffer at `0x5EF0EB`..`0x5EF158` inside the same section.
+* **Runtime cave space:** the pre-existing `.text` tail caves (`0x568EB4`..`0x568F8F`) only leave ~185 zero bytes; `DAL.run` was already near-full, so the new code uses the appended section rather than squeezing into `.text`.
+
+---
+
 ## 2. Core Network Framing, Crypto & Connection State Machine
 
 ### Wire Framing & Winsock Mapping
@@ -314,6 +332,7 @@ The nickname screen's delete flow was previously undocumented. Verified from `FU
 * `FUN_0041CB20`: Send primitive `(opcode, payload, len, socket)`.
 * `FUN_0041CC80`: Recv header `[u16 opcode][u16 len]` and `len` payload bytes into `conn+0x100` (opcode at `conn+0xFC`, len at `conn+0xFE`).
 * `FUN_0041CD40`: Network error handler (`FUN_00525650` `WSAGetLastError`: e.g. `0x2741` `WSAENETUNREACH` → `0x1d` `MSG_ERROR_NETWORK_NOT_ADDRESS` / `"Wrong server IP address."`, `0x1a` `WSAECONNREFUSED`, `0x1b` `WSAETIMEDOUT`, `0x1c` `WSAECONNRESET`, `0x20` `WSAEHOSTUNREACH`).
+* `FUN_0041CB80` (read helper): returns `-5` when `recv` returns 0 (graceful peer socket close/FIN) and `-4` on socket error; callers map `-5` to network error code `0x1c` → `MSG_ERROR_NETWORK_DISCONNECT` ("You are disconnected from the server."). No dedicated server-shutdown opcode was needed for graceful close; `MSG_HACK_PROGRAM_EXIT` / `MSG_TIME_SHUTDOWN_SERVER_*` keys exist in `MSG.DAT` but their trigger flow is not reversed.
 
 
 
@@ -355,14 +374,14 @@ The nickname screen's delete flow was previously undocumented. Verified from `FU
 | `app+0x7218` | Name buffer (updated by `1060` / `3038`) |
 | `app+0x74A4` / `0x74C7` | 51-byte copy target from opcode `1003` (`0x46B9A4`); `app+0x74C7` (`+0x23`) receives game IP |
 | `app+0x7F28` | 36 × 22-byte room-row buffer populated by opcode `3025` (`FUN_0040BF90` marks kind=1 for names matching the static wide-string table at `app+0x8240`); rendered by `FUN_00404EE0` (name + players u32 `+0x12`, magenta/gray by kind `+0x11`) only when lobby view page (`lobby+0x930`)+0x1C4 == 2 |
-| `app+0x8740` | Login server IP string from `DUEL.INI` `[INFO] LOGIN_SERVER` (e.g. `"127.0.0.1"`) |
+| `app+0x8740` | Login server IP string from `DUEL.INI` `[INFO] LOGIN_SERVER` (e.g. `"127.0.0.1"`; IPv4 literal only — `inet_addr`) |
 | `app+0x956C` | `TUTORIAL_CANCEL` flag loaded from `SAVE\<name>.INI` (`FUN_0040E370` / `FUN_0040E490`) |
 
 ### Connection Manager (`FUN_0046B600`) & Dispatcher (`FUN_0046B7C0`)
 
-* **Login (`:10000`):** Connects to `app+0x8740:10000` (`FUN_00448700`, `FUN_00449130`). Flow: Server `1002` (`0x3EA`, 4-byte challenge) → Client `2000` (`0x7D0`, 96 B creds) → Server `3000` (`0xBB8`, `payload[0]==1` = success, fade via `FUN_004A9250`).
-* **Opcode `1003` (`0x3EB`, 51 B):** Copies 51 B (`12` dwords + word + byte) to `app+0x74A4` (placing IP at `app+0x74C7` / offset `0x23` in payload) and transitions manager to **state 4**. *(The earlier `0x00437670` and `0x0046B6B9` IP-redirect patches were reverted once `1003` offset `0x23` was found to populate `app+0x74C7` natively.)* **Structure re-verified:** only the IP string at `+0x23` is consumed -- state 4 dials `app+0x74C7` on the hardcoded port `10001` and nothing else in the 51-byte window is read, so bytes `+0x00..+0x22` / `+0x24..+0x32` are stored but unused and may stay zero (no recoverable field semantics beyond the IP). The opcode is registered with a `510`-byte (`0x1FE`) buffer, but the handler copies only the first 51 bytes, so the client never reads past them.
-* **State 4 (`0x46B690`):** Closes existing socket if `app+0x53A4 != 0`, clears `app+0x53A8`, connects to the world server on port `10001` (`0x2711`) using `app+0x74C7` (reverted from `app+0x8740`). Success → **state 5**; failure → **state 1**.
+* **Login (`:LOGIN_PORT`, default 10000):** Connects to `app+0x8740:LOGIN_PORT` (`FUN_00448700`, `FUN_00449130`; port comes from the §1h stub). Flow: Server `1002` (`0x3EA`, 4-byte challenge) → Client `2000` (`0x7D0`, 96 B creds) → Server `3000` (`0xBB8`, `payload[0]==1` = success, fade via `FUN_004A9250`).
+* **Opcode `1003` (`0x3EB`, 51 B):** Copies 51 B (`12` dwords + word + byte) to `app+0x74A4` (placing IP at `app+0x74C7` / offset `0x23` in payload) and transitions manager to **state 4**. *(The earlier `0x00437670` and `0x0046B6B9` IP-redirect patches were reverted once `1003` offset `0x23` was found to populate `app+0x74C7` natively.)* **Structure re-verified:** only the IP string at `+0x23` is consumed -- state 4 dials `app+0x74C7` on `WORLD_PORT` (default `10001`, §1h) and nothing else in the 51-byte window is read, so bytes `+0x00..+0x22` / `+0x24..+0x32` are stored but unused and may stay zero (no recoverable field semantics beyond the IP). The opcode is registered with a `510`-byte (`0x1FE`) buffer, but the handler copies only the first 51 bytes, so the client never reads past them.
+* **State 4 (`0x46B690`):** Closes existing socket if `app+0x53A4 != 0`, clears `app+0x53A8`, connects to the world server on `WORLD_PORT` (default `10001`; stub at `0x46B6BE`) using `app+0x74C7` (reverted from `app+0x8740`). Success → **state 5**; failure → **state 1**.
 * **State 5 / `FUN_0046B7C0`:**
 * `1002` (`0x3EA`) → Client replies `2009` (`0x7D9`, 134 B).
 * `3009` (`0xBC1`) with `payload[0] == 1` → calls `FUN_004A9250` and enters **state 6** (lobby / nickname screen). `payload[0] != 1` disconnects.
@@ -391,8 +410,8 @@ Opcode table registered by `FUN_005246E0` (each `FUN_00525AC0(opcode, flag, size
 * Client `2003` (`0x7D3`) creates character → Server `3003` (`0xBBB`) / `3004` (`0xBBC`).
 
 
-* **Channel list (`1004` / `0x3EC`, `FUN_00437B80` / `FUN_00438000`):** 570 bytes (`10` rows × `0x39` / 57 B) copied to `this+0x908`, setting `this+0xB44 = 1`. Each row: NUL-terminated channel name at `+0x00` (33 B, ≤ 32 chars; empty row disables it), NUL-terminated game-server IP string at **`+0x21`** (18 B through `+0x32`, ≤ 17 chars; valid IPv4 so `inet_addr` succeeds on Join), `u16` current load at **`+0x33`**, `u16` capacity at **`+0x35`** (LE; `+0x37..+0x38` padding). `FUN_00438000` reads both u16s, computes load/capacity, and updates the per-row fullness/status gauge (stored per row at UI `+0x18C+4k`). Because the nickname screen drops `1004`, the mock pushes `1004` periodically (~1.5 s) after `3009` until the game socket closes. Server advertises per-row IPs via `--channel-ips` (default single `127.0.0.1`), loads via `--channel-loads` (default `0`), and capacities via `--channel-capacities` (default `100`). Each channel row is a game-server endpoint on the client's hardcoded port 10003; add rows only when running additional game servers.
-* **Channel Join → Port `10003`:** Selecting a channel with `this+0xB44` set and row selected (`ui+0x1B4`) closes `10001` (`FUN_0041C9D0`) and connects to the channel record's IP (`+0x21`) on port **`10003`** (`0x2713`, `FUN_0041C950`).
+* **Channel list (`1004` / `0x3EC`, `FUN_00437B80` / `FUN_00438000`):** 570 bytes (`10` rows × `0x39` / 57 B) copied to `this+0x908`, setting `this+0xB44 = 1`. Each row: NUL-terminated channel name at `+0x00` (33 B, ≤ 32 chars; empty row disables it), NUL-terminated game-server IP string at **`+0x21`** (18 B through `+0x32`, ≤ 17 chars; valid IPv4 so `inet_addr` succeeds on Join), `u16` current load at **`+0x33`**, `u16` capacity at **`+0x35`** (LE; `+0x37..+0x38` padding). `FUN_00438000` reads both u16s, computes load/capacity, and updates the per-row fullness/status gauge (stored per row at UI `+0x18C+4k`). Because the nickname screen drops `1004`, the mock pushes `1004` periodically (~1.5 s) after `3009` until the game socket closes. Server advertises per-row IPs via `--channel-ips` (default single `127.0.0.1`), loads via `--channel-loads` (default `0`), and capacities via `--channel-capacities` (default `100`). Each channel row is a game-server endpoint on the client's `GAME_PORT` (default 10003; §1h); add rows only when running additional game servers.
+* **Channel Join → `GAME_PORT` (default 10003):** Selecting a channel with `this+0xB44` set and row selected (`ui+0x1B4`) closes the world socket (`FUN_0041C9D0`) and connects to the channel record's IP (`+0x21`) on `GAME_PORT` (stub at `0x43797B`, §1h; `FUN_0041C950`).
 
 ### 3005 Player Info Block Layout (`app+0x7040`, 451 B)
 
@@ -454,7 +473,7 @@ Therefore:
 * `InnerShrine` and `Neo_Frontier` have map-info/maptex packs present and config entries, but are excluded because `LOAD_MAPCOUNT = 2`. Raising it to `4` in `PACK/STRING.DRP` (same-length byte edit) should load them into mode 0; `FRONTIER_MAPINFO.DRP`/`FRONTIER_MAPTEX.DRP` exist but have no map entry in this config.
 * `BLADE_DEFAULT.DRP` (and `BLADE_DETAIL.DRP`/`BLADE_ETC.DRP`/`BLADE_AVATAR.DRP`) are only model/animation/texture asset packs; playability comes from the category-0 unit record in `DATA_PACK.DRP`. Blade was previously excluded by flags bit 30 and is restored by the §1c `DATA_PACK.DRP` patch.
 
-### Game Socket (`:10003`), Waiting Room & Result Screen (`FUN_00444C00`, `FUN_004505F0`, `FUN_00450B90`)
+### Game Socket (`:GAME_PORT`, default 10003), Waiting Room & Result Screen (`FUN_00444C00`, `FUN_004505F0`, `FUN_00450B90`)
 
 * **Game handshake:** Server sends `1002` → Client sends `2009` (134 B) → Server sends `3025` (794 B) and `3009` (`01 00 00 00`).
 * **Game dispatcher (`FUN_00450B90`) waiting-room opcodes** (opcode at `ctx+0xFC`, payload at `ctx+0x100`; no flag byte — the payload is the raw block):

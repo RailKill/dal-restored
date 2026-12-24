@@ -14,14 +14,15 @@ use crate::net;
 use crate::patch::filelist::{self, VERIFY_FILES};
 use crate::patch::http::{self, Request, Response};
 
-/// Default port: `DALPatch.run` dials `PATCH_SERVER` on hardcoded port 80.
-pub const DEFAULT_PORT: u16 = 80;
+/// Default port for the HTTP patch server. The client reads `PATCH_PORT`
+/// from `DUEL.INI` (default 10002) after the client port patch.
+pub const DEFAULT_PORT: u16 = 10002;
 
 /// CLI for `patch_server`.
 #[derive(Parser, Debug)]
 #[command(name = "patch_server", about = "Mock DAL patch (HTTP) server")]
 pub struct Args {
-    /// TCP port to listen on (the launcher always connects to 80).
+    /// TCP port to listen on (the client reads PATCH_PORT from DUEL.INI).
     #[arg(default_value_t = DEFAULT_PORT)]
     pub port: u16,
 
@@ -71,19 +72,17 @@ fn handle(request: &Request, game_dir: &Path, filelist: &Path) -> Response {
     }
 }
 
-/// Serve the cached `FILELIST.DAT`, building and writing it only when missing.
+/// Build `FILELIST.DAT` from the game directory on every request.
 ///
-/// The manifest is generated once (at startup, or on first request after the
-/// admin deletes it) so repeated launcher requests never re-hash the game
-/// directory.
+/// The launcher rewrites `DUEL.INI` on each run, so a cached manifest would
+/// go stale immediately after an upgrade or configuration change. Re-hashing
+/// the three verified files is cheap; the generated copy is still written to
+/// `filelist` for debugging/inspection.
 fn serve_filelist(game_dir: &Path, filelist: &Path) -> Response {
-    if let Ok(body) = fs::read(filelist) {
-        return Response::ok("application/octet-stream", body);
-    }
     match filelist::build(game_dir) {
         Ok(body) => {
             if let Err(err) = fs::write(filelist, &body) {
-                log::log(&format!("[req] !! cannot cache FILELIST.DAT: {err}"));
+                log::log(&format!("[req] !! cannot write FILELIST.DAT: {err}"));
             }
             Response::ok("application/octet-stream", body)
         }

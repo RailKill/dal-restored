@@ -1,0 +1,5 @@
+[build]
+target-dir = "server/target"
+
+[alias]
+xtask = "run -p xtask --"

@@ -1,0 +1,10 @@
+# DAL Restored launcher configuration (place next to DAL_Restored_*.exe).
+#
+# [online] configures DAL_Restored_Online.exe. Set host to the public server's
+# hostname or IPv4 address. Leave empty to disable Online mode until configured.
+[online]
+host = ""
+login_port = 10000
+world_port = 10001
+game_port = 10003
+patch_port = 10002

@@ -1,0 +1,226 @@
+//! Reproducible client binary patching from the pristine originals in
+//! `tools/pristine/`.
+
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+use crate::legacy::{DAL_PATCH_CAVE, DAL_RUN_CAVE, LEGACY_DAL_PATCH, LEGACY_DAL_RUN};
+
+pub const PRISTINE_DAL_RUN_SHA: &str =
+    "d8b554b8673d996b4a1b7fd4d408233f1f51846b62df47ee36929754387581b0";
+pub const PRISTINE_DAL_PATCH_SHA: &str =
+    "5a4513a12f26622977af89094a264969adfc0d36208a0a9e5376a879e6db8937";
+
+pub const PATCHED_DAL_RUN_SHA: &str =
+    "bf94a8ab71e21e48e3fbf6213f6802788b601060619775ce4987326ecf405e8d";
+pub const PATCHED_DAL_PATCH_SHA: &str =
+    "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn apply(
+    data: &mut [u8],
+    offset: usize,
+    before: &[u8],
+    after: &[u8],
+    name: &str,
+) -> Result<(), String> {
+    if before.len() != after.len() {
+        return Err(format!("patch {name}: before/after length mismatch"));
+    }
+    let end = offset
+        .checked_add(before.len())
+        .ok_or_else(|| format!("patch {name}: offset overflow"))?;
+    if end > data.len() {
+        return Err(format!("patch {name}: range out of bounds"));
+    }
+    if &data[offset..end] != before {
+        return Err(format!(
+            "patch {name}: unexpected bytes at 0x{offset:x} (got {}, expected {})",
+            hex_prefix(&data[offset..end]),
+            hex_prefix(before)
+        ));
+    }
+    data[offset..end].copy_from_slice(after);
+    Ok(())
+}
+
+fn hex_prefix(data: &[u8]) -> String {
+    data.iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn apply_legacy(
+    data: &mut [u8],
+    table: &[(usize, &[u8], &[u8], &str)],
+    prefix: &str,
+) -> Result<(), String> {
+    for (offset, before, after, name) in table {
+        apply(data, *offset, before, after, &format!("{prefix}:{name}"))?;
+    }
+    Ok(())
+}
+
+fn patch_dal_patch(data: &mut [u8]) -> Result<(), String> {
+    // Legacy patches: 0x40AA22 (75 23 -> EB 23) and 0x40AA4F (74 1A -> EB 1A).
+    apply_legacy(data, LEGACY_DAL_PATCH, "DALPatch.run")?;
+
+    // Ignore DUEL.INI MD5 mismatches (skip the download/overwrite branch).
+    // The launcher owns DUEL.INI (per-mode server IP and ports); the
+    // launch-ready flags are set by the remaining verify flow.
+    apply(
+        data,
+        0xdbec,
+        &[0x75, 0x0e],
+        &[0x90, 0x90],
+        "DALPatch.run:duel_ini_verify_skip",
+    )?;
+
+    // HTTP patch port now comes from [INFO] PATCH_PORT (default 10002)
+    // instead of the hardcoded immediate 80.
+    apply(
+        data,
+        0xbb5e,
+        &[0x8b, 0x86, 0xc0, 0x01, 0x00],
+        &[0xe9, 0xeb, 0x52, 0x03, 0x00],
+        "DALPatch.run:patch_port_site",
+    )?;
+    let cave_off = 0x40e4e;
+    let cave_end = cave_off + DAL_PATCH_CAVE.len();
+    if cave_end > data.len() || data[cave_off..cave_end].iter().any(|b| *b != 0) {
+        return Err("DALPatch.run: cave region is not zero-filled".into());
+    }
+    data[cave_off..cave_end].copy_from_slice(DAL_PATCH_CAVE);
+    Ok(())
+}
+
+fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
+    // Legacy patches preserve all pre-existing DAL.run changes.
+    apply_legacy(data, LEGACY_DAL_RUN, "DAL.run")?;
+
+    // Login/world/game ports come from DUEL.INI via stubs in the new .cave
+    // section. Each site is a 5-byte `mov ecx, imm32` replaced by `call rel32`.
+    let port_sites: &[(usize, &[u8; 5], &str)] = &[
+        (
+            0x47bba,
+            &[0xe8, 0x02, 0x69, 0x1a, 0x00],
+            "DAL.run:login_port_site",
+        ),
+        (
+            0x6aabe,
+            &[0xe8, 0x0c, 0x3a, 0x18, 0x00],
+            "DAL.run:world_port_site_1",
+        ),
+        (
+            0x36a75,
+            &[0xe8, 0x55, 0x7a, 0x1b, 0x00],
+            "DAL.run:world_port_site_2",
+        ),
+        (
+            0x36d7b,
+            &[0xe8, 0x5d, 0x77, 0x1b, 0x00],
+            "DAL.run:game_port_site",
+        ),
+    ];
+    let orig_ports: [&[u8; 5]; 4] = [
+        &[0xb9, 0x10, 0x27, 0x00, 0x00],
+        &[0xb9, 0x11, 0x27, 0x00, 0x00],
+        &[0xb9, 0x11, 0x27, 0x00, 0x00],
+        &[0xb9, 0x13, 0x27, 0x00, 0x00],
+    ];
+    for ((offset, after, name), before) in port_sites.iter().zip(orig_ports.iter()) {
+        apply(data, *offset, *before, *after, name)?;
+    }
+
+    // Add a read/write/execute `.cave` section at VA 0x5ef000 (RVA 0x1ef000)
+    // containing the port parser, the three stubs and their strings/globals.
+    if u16::from_le_bytes([data[0x14e], data[0x14f]]) != 4 {
+        return Err("DAL.run: unexpected NumberOfSections".into());
+    }
+    data[0x14e..0x150].copy_from_slice(&5u16.to_le_bytes());
+    if u32::from_le_bytes([data[0x198], data[0x199], data[0x19a], data[0x19b]]) != 0x1ef000 {
+        return Err("DAL.run: unexpected SizeOfImage".into());
+    }
+    data[0x198..0x19c].copy_from_slice(&0x1f0000u32.to_le_bytes());
+    if u32::from_le_bytes([data[0x168], data[0x169], data[0x16a], data[0x16b]]) != 0x84600 {
+        return Err("DAL.run: unexpected SizeOfInitializedData".into());
+    }
+    data[0x168..0x16c].copy_from_slice(&0x85600u32.to_le_bytes());
+
+    let hdr_off = 0x2e0;
+    if data[hdr_off..hdr_off + 40].iter().any(|b| *b != 0) {
+        return Err("DAL.run: section header slot is not empty".into());
+    }
+    let mut hdr = [0u8; 40];
+    hdr[0..8].copy_from_slice(b".cave\0\0\0");
+    hdr[8..12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+    hdr[12..16].copy_from_slice(&0x1ef000u32.to_le_bytes()); // VirtualAddress (RVA)
+    hdr[16..20].copy_from_slice(&0x1000u32.to_le_bytes()); // SizeOfRawData
+    hdr[20..24].copy_from_slice(&0x1dd400u32.to_le_bytes()); // PointerToRawData
+    hdr[36..40].copy_from_slice(&0xe0000020u32.to_le_bytes()); // RWX + code
+    data[hdr_off..hdr_off + 40].copy_from_slice(&hdr);
+
+    if data.len() != 0x1dd400 {
+        return Err(format!(
+            "DAL.run: unexpected pristine size 0x{:x}",
+            data.len()
+        ));
+    }
+    let mut raw = vec![0u8; 0x1000];
+    raw[..DAL_RUN_CAVE.len()].copy_from_slice(DAL_RUN_CAVE);
+    data.extend_from_slice(&raw);
+    Ok(())
+}
+
+/// Produce the patched `(DAL.run, DALPatch.run)` bytes from tracked pristine copies.
+pub fn build_patched_client(root: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let pristine_dir = root.join("tools").join("pristine");
+    let run_path = pristine_dir.join("DAL.run");
+    let patch_path = pristine_dir.join("DALPatch.run");
+
+    let run_orig =
+        std::fs::read(&run_path).map_err(|e| format!("cannot read {}: {e}", run_path.display()))?;
+    let patch_orig = std::fs::read(&patch_path)
+        .map_err(|e| format!("cannot read {}: {e}", patch_path.display()))?;
+
+    let run_sha = sha256_hex(&run_orig);
+    if run_sha != PRISTINE_DAL_RUN_SHA {
+        return Err(format!(
+            "{}: unexpected pristine SHA-256 {run_sha}",
+            run_path.display()
+        ));
+    }
+    let patch_sha = sha256_hex(&patch_orig);
+    if patch_sha != PRISTINE_DAL_PATCH_SHA {
+        return Err(format!(
+            "{}: unexpected pristine SHA-256 {patch_sha}",
+            patch_path.display()
+        ));
+    }
+
+    let mut run = run_orig;
+    patch_dal_run(&mut run)?;
+    let mut patch = patch_orig;
+    patch_dal_patch(&mut patch)?;
+
+    let run_sha = sha256_hex(&run);
+    if run_sha != PATCHED_DAL_RUN_SHA {
+        return Err(format!(
+            "patched DAL.run SHA-256 mismatch: {run_sha} (expected {PATCHED_DAL_RUN_SHA})"
+        ));
+    }
+    let patch_sha = sha256_hex(&patch);
+    if patch_sha != PATCHED_DAL_PATCH_SHA {
+        return Err(format!(
+            "patched DALPatch.run SHA-256 mismatch: {patch_sha} (expected {PATCHED_DAL_PATCH_SHA})"
+        ));
+    }
+
+    Ok((run, patch))
+}

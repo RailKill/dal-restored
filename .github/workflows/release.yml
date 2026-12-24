@@ -1,0 +1,111 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for artifacts (e.g. v0.1.0-dev)'
+        required: true
+        default: 'v0.0.0-dev'
+      release:
+        description: 'Create/update a draft GitHub Release with the artifacts'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build client + Windows server packages
+        shell: bash
+        run: |
+          cargo xtask package-client --version "$VERSION" --out dist
+          cargo xtask package-server --version "$VERSION" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zips-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build server package
+        run: cargo xtask package-server --version "$VERSION" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zips-linux-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build server package
+        run: cargo xtask package-server --version "$VERSION" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zips-linux-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    env:
+      CC_aarch64_apple_darwin: clang
+      CFLAGS_aarch64_apple_darwin: '-target arm64-apple-darwin'
+      CC_x86_64_apple_darwin: clang
+      CFLAGS_x86_64_apple_darwin: '-target x86_64-apple-darwin'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build server packages (arm64 + x64)
+        run: |
+          cargo xtask package-server --triple aarch64-apple-darwin --version "$VERSION" --out dist
+          cargo xtask package-server --triple x86_64-apple-darwin --version "$VERSION" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zips-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux-x64, linux-arm64, macos]
+    if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.release) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -l dist
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/*.zip --clobber
+          else
+            gh release create "$VERSION" dist/*.zip \
+              --draft \
+              --title "DAL Restored $VERSION" \
+              --generate-notes
+          fi

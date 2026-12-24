@@ -7,7 +7,7 @@
 | `login_server` | 10000 | Argon2id account auth, session issuance, 3000 + 1003 redirect with session token |
 | `world_server` | 10001 | Formerly the ACCOUNT server: character list/create/delete, channel list, login-session handoff |
 | `game_server` | 10003 | Authenticated lobby, shared waiting rooms, hero select/loading relay |
-| `patch_server` | 80 | HTTP patch/filelist server (unchanged, no DB/TUI) |
+| `patch_server` | 10002 | HTTP patch/filelist server (client reads `PATCH_PORT` from `DUEL.INI`; no DB/TUI) |
 | `dal_all` | 10000/10001/10003 | All-in-one LAN/demo binary (defaults `PERSIST=0`, shared in-memory store) |
 | `dalctl` | — | Central TUI, log multiplexer, process supervisor, one-shot admin CLI |
 
@@ -57,19 +57,22 @@ Each service binds an admin TCP listener on `127.0.0.1` by default: login `11000
 
 Commands:
 
-* `login`: `status`, `create_user {username,password}`, `delete_user {username}`, `set_password {username,password}`, `list_users`
-* `world`: `status`, `list_users`, `list_characters {username}`, `create_character {username,name}`, `delete_character {username,name}`, `set_cra {username,amount,character?}`, `set_rank {username,rank,character?}`
-* `game`: `status`, `list_rooms`, `kick {username|character}`, `broadcast {message}`
+* `login`: `status`, `create_user {username,password}`, `delete_user {username}`, `set_password {username,password}`, `list_users`, `shutdown` (alias `kick_all`) — shuts down all tracked client sockets for graceful disconnect
+* `world`: `status`, `list_users`, `list_characters {username}`, `create_character {username,name}`, `delete_character {username,name}`, `set_cra {username,amount,character?}`, `set_rank {username,rank,character?}`, `shutdown` (alias `kick_all`) — shuts down all tracked client sockets for graceful disconnect
+* `game`: `status`, `list_rooms`, `kick {username|character}`, `broadcast {message}`, `shutdown` (alias `kick_all`) — shuts down all connected game/lobby client sockets for graceful disconnect
 
 `dalctl` usage:
 
-* `dalctl up` — with `--persist 1`, spawns separate `login_server`, `world_server`, `game_server` processes sharing the configured DB; with `--persist 0`, spawns one `dal_all` process so the in-memory store (accounts/sessions/characters) is shared across the three listeners. Aggregates stdout/stderr and opens the TUI. `--with-patch --game-dir <client>` also spawns `patch_server`; `--headless` prints prefixed logs instead of the TUI.
-* `dalctl attach` — TUI connected to already-running admin ports (`--login`, `--world`, `--game`, `--token`).
+* `dalctl up` — with `--persist 1`, spawns separate `login_server`, `world_server`, `game_server` processes sharing the configured DB; with `--persist 0`, spawns one `dal_all` process so the in-memory store (accounts/sessions/characters) is shared across the three listeners. Aggregates stdout/stderr and opens the TUI. `--with-patch --game-dir <client>` also spawns `patch_server` (default `--patch-port 10002`); `--headless` prints prefixed logs instead of the TUI. `--ip <addr>` and `--channel-ips <list>` override the advertised world/game IPs (passed through to the spawned servers; used by `DAL_Restored_Local.exe` to advertise the host's LAN IP).
+* `dalctl attach` — TUI connected to already-running admin ports (`--login`, `--world`, `--game`, `--token`). Used by the launcher's **Open dalctl Console** button (only one attach console per launcher session).
+* On quit/Ctrl+C `dalctl up` sends `shutdown` to the three admin endpoints before killing its children so connected clients close their sockets instead of waiting for a timeout.
 * TUI input: the prompt shows the active target (`[login >]`, `[world >]`, `[game >]`); **Tab** cycles it and bare commands go to that server (e.g. `[login >] create_user alice secret`, then Tab to world and type `set_cra alice 50000`). Explicit prefixes (`login ...`, `world ...`, `game ...`) still work and switch the active target. Also `help`, `clear`, `quit`.
 * TUI layout: colored aligned log pane on top (`[login]`, `[world]`, `[game ]` with neutral timestamps), a blank separator, the `[dalctl]` command-output pane, another blank separator, and the `[login >]` input line. Server `======` banners were removed and log tags are lowercase. The log pane has a right-side scrollbar (centered heavy `┃` idle thumb, full `█` while clicked/dragging, over a light `│` track): mouse wheel scrolls, dragging the thumb/track scrolls, PgUp/PgDn/Home/End also work. Left-dragging over log text selects it inline and copies it to the OS clipboard on release (Windows clipboard API; OSC 52 fallback elsewhere). **F2** toggles mouse capture off for terminal-native selection. Bracketed paste is enabled. Ctrl+C/Esc quits, Tab cycles target server, Up/Down recalls command history.
 * Room defaults: `1007` header `room_number` is zero-based (client displays `+1`); new PVP rooms default to Random Map (`map_id = 0`, resolved to map 1/2 at `2010`); PVM defaults to map 5. Opcode `2017` (time-limit index u16) is answered with `3017` and persisted in `1007` header `+0x3A`. Refreshed `1007` packets in a room are preceded by `3011` (`map_ack` with the room's map id) so the client's forced map-list rebuild keeps the selected map instead of resetting the dropdown to Random Map on team/ready/etc. changes.
 * `dalctl cmd <login|world|game> <command...>` — one-shot command printing JSON.
-* `scripts/run_all_developer_test.bat` builds release binaries and calls `dalctl up` (defaults `PERSIST=0`, TUI; set `HEADLESS=1` for plain aggregated logs, `PERSIST=1`/`DB_URL` for persistence).
+* `scripts/run_all_developer_test.bat` builds release binaries and calls `dalctl up` (defaults `PERSIST=0`, `PATCH_PORT=10002`, TUI; set `HEADLESS=1` for plain aggregated logs, `PERSIST=1`/`DB_URL` for persistence).
+
+`patch_server` rebuilds `FILELIST.DAT` from `--game-dir` on every request (writing an inspection copy to `FILELIST.DAT`/`--filelist`) instead of serving a cached manifest, because the launcher rewrites `DUEL.INI` on every launch and stale manifests would trigger verification loops after upgrades.
 
 ## Notes / limits
 
@@ -77,3 +80,37 @@ Commands:
 * Thread-per-connection networking and synchronous storage remain; the service/storage split is in place for a later `tokio` + connection-pool migration.
 * Guilds and friends are not implemented in storage yet; old demo/fake social data was removed.
 * Gameplay match outcome parsing is not complete: `1013` raw submissions are recorded in `matches`, while profile CRA/rank changes come from admin commands (and character create/delete is fully persisted).
+
+## Launchers (`launcher/`)
+
+`launcher/` builds one Windows binary (`dal-launcher`), packaged under two names by `xtask`:
+
+* **`DAL_Restored_Local.exe`** — opens a Win32 dialog (single instance per Windows session, named mutex `Local\DAL_Restored_Local_Launcher`):
+  * **Host Local Server**: writes `client/DUEL.INI` with `LOGIN_SERVER = 127.0.0.1` + chosen ports, switches the same window to a **hosting view** (status line with LAN IP/ports/mode, live read-only log pane, **Open dalctl Console**, **Allow LAN Through Firewall**, **Close**), and starts a worker thread. The worker spawns `server/dalctl.exe up --headless --persist 0|1 --login-port/--world-port/--game-port/--patch-port ... --ip <lan-ip> --channel-ips <lan-ip> --with-patch --game-dir <client>` with piped stdout/stderr (tee'd to the dialog log and `logs/server.log`, cwd `data/`). With persistence enabled it passes `--db-url <root>/data/dal.sqlite`. It waits for all four ports, launches `client/DAL.exe` (cwd `client/`), and ties lifetime to the client with a Windows Job Object (`KILL_ON_JOB_CLOSE`). When `DAL.run` exits or the patcher closes without starting it, the worker sends admin `shutdown` to all three admin ports (kick connected players), terminates the job, and the dialog returns to the host/join form (window stays open).
+  * **Open dalctl Console**: spawns `server/dalctl.exe attach --login 127.0.0.1:11000 --world 127.0.0.1:11001 --game 127.0.0.1:11003` in a new console window for the full TUI (live logs, Tab-target admin commands, history). Only one attach console may run at a time; closing it does not stop the servers.
+  * **Join LAN Server**: accepts an IPv4 literal or hostname, resolves it to IPv4 in the launcher (the client only accepts `inet_addr` literals), preflights TCP to the host's patch + login ports, writes `DUEL.INI`, closes the dialog, and launches the client without local servers.
+  * **Advanced ports**: `LOGIN_PORT` 10000, `WORLD_PORT` 10001, `GAME_PORT` 10003, `PATCH_PORT` 10002 (see `GAME.md` §1h and `LAUNCHER.md`).
+  * **Allow LAN Through Firewall**: re-launches itself elevated (`--firewall-helper <root>`) and runs `netsh advfirewall` add rules for `patch_server.exe`, `dal_all.exe`, `login_server.exe`, `world_server.exe`, `game_server.exe` (inbound, private+domain profiles, program-scoped).
+  * **Close / window X while hosting**: asks for confirmation, sends admin `shutdown` to kick all clients, terminates the job (including the local game client), and exits. If hosting already stopped, the window closes immediately.
+  * Current release is plaintext (pre-TLS); the dialog shows a warning when persistence is relevant.
+* **`DAL_Restored_Online.exe`** — no local servers; reads `launcher.toml` `[online]` (`host`, four ports; hostname/IPv4; empty host disables unless compiled `DAL_ONLINE_HOST` is set), resolves to IPv4, renders `DUEL.INI`, launches the client.
+* **`DUEL.INI` ownership:** the launchers render `client/DUEL.INI` from `client/DUEL.INI.template` on every run (`{LOGIN_SERVER}`, `{PATCH_SERVER}`, `{LOGIN_PORT}`, `{WORLD_PORT}`, `{GAME_PORT}`, `{PATCH_PORT}`). `DALPatch.run` is patched to ignore `DUEL.INI` MD5 mismatches, so per-client IP/port differences are allowed while `DALPatch.run`/`DAL.exe` verification stays active (release versions must match between host and joiners).
+* **Dev options / console:** `--root <dir>` (or `DAL_RESTORED_ROOT`; default = exe directory), `--mode local|online` (default inferred from exe filename), `--console` (best-effort stderr logging). Debug builds (`cargo xtask stage`) keep the console subsystem, title it `DAL Restored launcher [debug build]`, print a banner + launcher log lines to it; release builds are GUI-subsystem with no console window. Runtime logs under `<root>/logs/launcher.log`; per-session server output in `<root>/logs/server.log`.
+
+## Release build & packaging (`xtask`)
+
+The repo is a Cargo workspace (`server`, `launcher`, `xtask`) with `.cargo/config.toml` setting the target directory to `server/target`. Client binaries are reproduced from pristine originals in `tools/pristine/` by the patch pipeline in `xtask` (see `GAME.md` §1h and `LAUNCHER.md`).
+
+```
+cargo xtask patch            # regenerate client/DAL.run + client/DALPatch.run from pristine
+cargo xtask patch --check    # verify working client binaries match the pipeline
+cargo xtask stage            # assemble the runnable Windows layout in dist/dev (debug build)
+cargo xtask package-client --version v0.1.0 --out dist
+cargo xtask package-server --triple x86_64-pc-windows-msvc --version v0.1.0 --out dist
+cargo xtask package --version v0.1.0 --out dist
+```
+
+* `stage` copies the patched client, server binaries and both launcher names (`DAL_Restored_Local.exe` / `DAL_Restored_Online.exe`) into `dist/dev` and hardlinks the large asset directories, so the real layout can be tested without packaging.
+* `package-client` builds `DAL_Restored-<version>-windows-x64.zip` (`client/`, `server/`, both launchers, `launcher.toml`, `README.txt` copied from `launcher/END_USER_README.txt`; excludes `*.bak`, `SAVE`, `XTrap`, cached `FILELIST.DAT`).
+* `package-server` builds `dal-servers-<version>-<linux-x64|linux-arm64|windows-x64|macos-arm64|macos-x64>.zip`.
+* `.github/workflows/release.yml` runs the same `xtask` commands on `v*` tag pushes (and `workflow_dispatch`), then creates/updates a **draft** GitHub Release with all zips attached. Publishing is manual.

@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -45,7 +46,10 @@ const ENTER_DELAY: Duration = Duration::from_millis(100);
 
 /// CLI for `world_server`.
 #[derive(Parser, Debug)]
-#[command(name = "world_server", about = "DAL world server (characters/channels)")]
+#[command(
+    name = "world_server",
+    about = "DAL world server (characters/channels)"
+)]
 pub struct Args {
     /// TCP port to listen on.
     #[arg(default_value_t = DEFAULT_PORT)]
@@ -67,6 +71,9 @@ struct WorldState {
     debug_protocol: bool,
     /// Active connections keyed by session token hash (prevents duplicate use).
     active_sessions: Mutex<HashMap<String, u64>>,
+    /// Every open world TCP connection (raw stream clone) for admin shutdown/kick.
+    connections: Mutex<HashMap<u64, Arc<Mutex<TcpStream>>>>,
+    next_conn_id: AtomicU64,
 }
 
 struct Session {
@@ -110,9 +117,7 @@ impl Session {
                     &common.channel_loads,
                     &common.channel_capacities,
                 );
-                log::log(&format!(
-                    "[world] >> pushing channel list (1004) #{count}"
-                ));
+                log::log(&format!("[world] >> pushing channel list (1004) #{count}"));
                 if let Err(err) = net::write_packet(&mut stream, OP_CHANNEL_LIST, &body) {
                     log::log(&format!("[world] !! channel push failed: {err}"));
                     break;
@@ -139,10 +144,24 @@ fn handle(stream: TcpStream, addr: SocketAddr, state: Arc<WorldState>) {
         "[world] connection from {}  (port {DEFAULT_PORT})",
         addr_string(addr)
     ));
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let shared = match stream.try_clone() {
+        Ok(clone) => Arc::new(Mutex::new(clone)),
+        Err(err) => {
+            log::log(&format!("[world] !! socket clone failed: {err}"));
+            return;
+        }
+    };
+    state
+        .connections
+        .lock()
+        .unwrap()
+        .insert(conn_id, Arc::clone(&shared));
     let (push_stop, push_done) = mpsc::channel();
-    if let Err(err) = run_handshake(stream, addr, state, push_stop, push_done) {
+    if let Err(err) = run_handshake(stream, addr, Arc::clone(&state), push_stop, push_done) {
         log::log(&format!("[world] connection error: {err}"));
     }
+    state.connections.lock().unwrap().remove(&conn_id);
     log::log(&format!(
         "[world] connection from {} closed",
         addr_string(addr)
@@ -157,7 +176,10 @@ fn run_handshake(
     push_done: mpsc::Receiver<()>,
 ) -> io::Result<()> {
     let challenge = random::challenge();
-    log::log(&format!("[world] generated challenge = {}", hex(&challenge)));
+    log::log(&format!(
+        "[world] generated challenge = {}",
+        hex(&challenge)
+    ));
     let mut payload = Vec::with_capacity(16);
     payload.extend_from_slice(&challenge);
     payload.extend_from_slice(&[0u8; 12]);
@@ -205,7 +227,11 @@ fn run_handshake(
                     "[world]     >> session OK user={:?} account_id={} (world authenticated)",
                     session_row.username, session_row.account_id
                 ));
-                net::write_packet(&mut stream, OP_ROOM_ROW_TABLE, &payload::empty_room_row_table())?;
+                net::write_packet(
+                    &mut stream,
+                    OP_ROOM_ROW_TABLE,
+                    &payload::empty_room_row_table(),
+                )?;
                 std::thread::sleep(ENTER_DELAY);
                 net::write_packet(&mut stream, OP_ENTER_LOBBY_RES, &[0x01, 0x00, 0x00, 0x00])?;
 
@@ -233,7 +259,8 @@ fn run_handshake(
                     .storage
                     .list_characters(s.account_id)
                     .unwrap_or_default();
-                let wire: Vec<Character> = characters.iter().map(CharacterRecord::to_wire).collect();
+                let wire: Vec<Character> =
+                    characters.iter().map(CharacterRecord::to_wire).collect();
                 log::log(&format!(
                     "[world] >> character-list request user={:?}: {} character(s) {:?}",
                     s.username,
@@ -320,11 +347,7 @@ fn run_handshake(
 
     if let Some(mut s) = session {
         s.shutdown();
-        state
-            .active_sessions
-            .lock()
-            .unwrap()
-            .remove(&s.token_hash);
+        state.active_sessions.lock().unwrap().remove(&s.token_hash);
     }
     log::log("[world] connection closed by client");
     Ok(())
@@ -381,6 +404,22 @@ fn admin_handler(state: Arc<WorldState>) -> AdminHandler {
     Arc::new(move |req: &Value| {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
+            "shutdown" | "kick_all" => {
+                let streams: Vec<Arc<Mutex<TcpStream>>> = {
+                    let mut connections = state.connections.lock().unwrap();
+                    connections.drain().map(|(_, stream)| stream).collect()
+                };
+                let count = streams.len();
+                for stream in &streams {
+                    if let Ok(guard) = stream.try_lock() {
+                        let _ = guard.shutdown(Shutdown::Both);
+                    }
+                }
+                log::log(&format!(
+                    "[world] admin shutdown: closed {count} connection(s)"
+                ));
+                Ok(json!({"shutdown": true, "connections": count}))
+            }
             "status" => Ok(json!({
                 "service": "world",
                 "backend": state.storage.backend_name(),
@@ -534,6 +573,8 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         common: Arc::new(args.common.clone()),
         debug_protocol: args.common.debug_protocol,
         active_sessions: Mutex::new(HashMap::new()),
+        connections: Mutex::new(HashMap::new()),
+        next_conn_id: AtomicU64::new(1),
     });
     admin::start(
         "world",

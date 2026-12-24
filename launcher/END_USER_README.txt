@@ -1,0 +1,53 @@
+DAL Restored
+============
+
+Extract this whole folder somewhere writable (not Program Files) and run one
+of the two launchers:
+
+  DAL_Restored_Local.exe   - Host a local/LAN game, or join a LAN host.
+  DAL_Restored_Online.exe  - Connect to the configured online server.
+
+Local / LAN
+-----------
+The Local launcher opens a dialog:
+
+  Host Local Server  Starts the servers on this PC and launches the game.
+                     The window then shows the hosting status and a live
+                     server log. Other players on your LAN join with your
+                     LAN IP (shown in the status line) and the same port
+                     values.
+  Join LAN Server    Enter the host's IPv4 address or hostname and click
+                     Join LAN Server. No local servers are started.
+
+While hosting, use "Open dalctl Console" for the full server admin TUI
+(live logs, commands such as create_user / set_cra / list_rooms). Only one
+dalctl console can be open at a time. Closing the hosting window asks for
+confirmation and disconnects all players. When the game exits, the servers
+stop and the host/join form returns.
+
+Only one DAL_Restored_Local.exe can run at a time on a Windows session.
+
+Use "Allow LAN Through Firewall" once on the host PC so other LAN machines
+can reach the server ports (Windows will ask for administrator approval).
+Logs are saved under logs\ (launcher.log and server.log).
+
+"Save progress on this PC" enables SQLite persistence (default is in-memory:
+PERSIST=0). Advanced ports can be changed for all four services.
+
+Pre-TLS notice: this release does not encrypt LAN traffic yet. Passwords
+sent to a PERSIST=1 host are visible to anyone sniffing the LAN; prefer
+PERSIST=0 on networks you do not trust.
+
+Online
+------
+Edit launcher.toml next to the launcher and set [online] host to the server
+hostname (or IPv4 address). Then run DAL_Restored_Online.exe.
+
+All players joining a LAN host should use the same release package
+version, so the launcher's DALPatch.run / DAL.exe verification matches.
+
+Files
+-----
+  client/       game client files (patched); the launcher rewrites DUEL.INI
+  server/       server binaries used by Local hosting
+  launcher.toml launcher configuration
