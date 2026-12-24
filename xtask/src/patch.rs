@@ -16,6 +16,11 @@ pub const PATCHED_DAL_RUN_SHA: &str =
 pub const PATCHED_DAL_PATCH_SHA: &str =
     "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
 
+pub const PRISTINE_DATA_PACK_SHA: &str =
+    "ef78c9ef07007623350ea8e8364a1c37373b9c83333147e028afecddf28d7530";
+pub const PATCHED_DATA_PACK_SHA: &str =
+    "cee6155fe621cbfdb2e6e69cb771a0b37a2d1e76d6ecc9644961e7dfd228de90";
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -176,6 +181,79 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
     raw[..DAL_RUN_CAVE.len()].copy_from_slice(DAL_RUN_CAVE);
     data.extend_from_slice(&raw);
     Ok(())
+}
+
+fn md5_16(data: &[u8]) -> [u8; 16] {
+    use md5::Digest as _;
+    md5::Md5::digest(data).into()
+}
+
+/// In-place hero flag patches for `PACK/DATA_PACK.DRP` (see GAME.md §1c).
+/// Each entry is `(file offset, original flags dword, patched flags dword, hero)`.
+const DATA_PACK_FLAG_PATCHES: &[(usize, u32, u32, &str)] = &[
+    (0x0003ee, 0x51004811, 0x91004811, "Illaroam"),
+    (0x0045c2, 0x50808411, 0x90808411, "Golsagh"),
+    (0x00497a, 0xc1004811, 0x81004811, "Grain"),
+    (0x0061d5, 0x40808211, 0x80808211, "Bhaint"),
+    (0x0064c3, 0x41002811, 0x81002811, "Bacchus"),
+    (0x00920e, 0xc0808211, 0x80808211, "Arina"),
+    (0x009dee, 0xc0804111, 0x80804111, "Janus"),
+    (0x00cb7c, 0xd1004411, 0x91004411, "Blade"),
+    (0x00d292, 0x41002111, 0x81002111, "Glam"),
+    (0x00e88a, 0xd0808211, 0x90808211, "Jiyan"),
+    (0x010774, 0x51002411, 0x91002411, "Aiant"),
+    (0x019949, 0xd1004811, 0x91004811, "Red Furies"),
+];
+
+fn patch_data_pack(data: &mut [u8]) -> Result<(), String> {
+    if data.len() < 16 {
+        return Err("DATA_PACK.DRP: file too small".into());
+    }
+    let body = data.len() - 16;
+    let old_tail = md5_16(&data[..body]);
+    if data[body..] != old_tail {
+        return Err("DATA_PACK.DRP: pristine trailing MD5 does not match body".into());
+    }
+    for (offset, before, after, hero) in DATA_PACK_FLAG_PATCHES {
+        let end = offset + 4;
+        if end > body {
+            return Err(format!(
+                "DATA_PACK.DRP: {hero} flags offset 0x{offset:x} out of range"
+            ));
+        }
+        let current = u32::from_le_bytes(data[*offset..end].try_into().unwrap());
+        if current != *before {
+            return Err(format!(
+                "DATA_PACK.DRP: {hero} flags at 0x{offset:x} are 0x{current:08x}, expected 0x{before:08x}"
+            ));
+        }
+        data[*offset..end].copy_from_slice(&after.to_le_bytes());
+    }
+    let new_tail = md5_16(&data[..body]);
+    data[body..].copy_from_slice(&new_tail);
+    Ok(())
+}
+
+/// Produce the patched `PACK/DATA_PACK.DRP` bytes from the tracked pristine copy.
+pub fn build_patched_data_pack(root: &Path) -> Result<Vec<u8>, String> {
+    let path = root.join("tools").join("pristine").join("DATA_PACK.DRP");
+    let orig = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sha = sha256_hex(&orig);
+    if sha != PRISTINE_DATA_PACK_SHA {
+        return Err(format!(
+            "{}: unexpected pristine SHA-256 {sha}",
+            path.display()
+        ));
+    }
+    let mut data = orig;
+    patch_data_pack(&mut data)?;
+    let sha = sha256_hex(&data);
+    if sha != PATCHED_DATA_PACK_SHA {
+        return Err(format!(
+            "patched DATA_PACK.DRP SHA-256 mismatch: {sha} (expected {PATCHED_DATA_PACK_SHA})"
+        ));
+    }
+    Ok(data)
 }
 
 /// Produce the patched `(DAL.run, DALPatch.run)` bytes from tracked pristine copies.

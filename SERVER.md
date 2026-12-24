@@ -99,7 +99,7 @@ Commands:
 
 ## Release build & packaging (`xtask`)
 
-The repo is a Cargo workspace (`server`, `launcher`, `xtask`) with `.cargo/config.toml` setting the target directory to `server/target`. Client binaries are reproduced from pristine originals in `tools/pristine/` by the patch pipeline in `xtask` (see `GAME.md` §1h and `PATCHER.md`).
+The repo is a Cargo workspace (`server`, `launcher`, `xtask`) with `.cargo/config.toml` setting the target directory to `server/target`. Patched client files (`DAL.run`, `DALPatch.run`, `PACK/DATA_PACK.DRP`) are reproduced from pristine originals in `tools/pristine/` by the patch pipeline in `xtask` (see `GAME.md` §1h and `PATCHER.md`).
 
 ```
 cargo xtask patch            # regenerate client/DAL.run + client/DALPatch.run from pristine

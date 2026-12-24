@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::patch::build_patched_client;
+use crate::patch::{build_patched_client, build_patched_data_pack};
 
 pub const SERVER_BINS: &[&str] = &[
     "dalctl",
@@ -147,6 +147,10 @@ fn should_skip_client_entry(rel: &Path) -> bool {
     {
         return true;
     }
+    let rel_slash = rel.to_string_lossy().replace('\\', "/");
+    if rel_slash == "PACK/DATA_PACK.DRP" {
+        return true;
+    }
     false
 }
 
@@ -156,6 +160,7 @@ fn populate_client_dir(root: &Path, client_out: &Path) -> Result<(), String> {
         return Err(format!("missing client directory {}", src_root.display()));
     }
     let (dal_run, dal_patch) = build_patched_client(root)?;
+    let data_pack = build_patched_data_pack(root)?;
     fs::create_dir_all(client_out).map_err(|e| format!("mkdir {}: {e}", client_out.display()))?;
 
     copy_tree_excluding(&src_root, client_out, Path::new(""))?;
@@ -163,6 +168,10 @@ fn populate_client_dir(root: &Path, client_out: &Path) -> Result<(), String> {
     fs::write(client_out.join("DAL.run"), &dal_run).map_err(|e| format!("write DAL.run: {e}"))?;
     fs::write(client_out.join("DALPatch.run"), &dal_patch)
         .map_err(|e| format!("write DALPatch.run: {e}"))?;
+    let pack_dir = client_out.join("PACK");
+    fs::create_dir_all(&pack_dir).map_err(|e| format!("mkdir {}: {e}", pack_dir.display()))?;
+    fs::write(pack_dir.join("DATA_PACK.DRP"), &data_pack)
+        .map_err(|e| format!("write PACK/DATA_PACK.DRP: {e}"))?;
 
     let template_path = src_root.join("DUEL.INI.template");
     let template = fs::read_to_string(&template_path)
@@ -448,31 +457,44 @@ pub fn package_server(
     Ok(zip_path)
 }
 
-/// Write the patched client binaries into the working `client/` directory.
-pub fn write_patched_client(root: &Path) -> Result<(String, String), String> {
+/// Write the patched client binaries/data into the working `client/` directory.
+pub fn write_patched_client(root: &Path) -> Result<(String, String, String), String> {
     let (run, patch) = build_patched_client(root)?;
+    let data_pack = build_patched_data_pack(root)?;
     let client = root.join("client");
     fs::write(client.join("DAL.run"), &run).map_err(|e| format!("write DAL.run: {e}"))?;
     fs::write(client.join("DALPatch.run"), &patch)
         .map_err(|e| format!("write DALPatch.run: {e}"))?;
+    fs::create_dir_all(client.join("PACK")).map_err(|e| format!("mkdir client/PACK: {e}"))?;
+    fs::write(client.join("PACK").join("DATA_PACK.DRP"), &data_pack)
+        .map_err(|e| format!("write PACK/DATA_PACK.DRP: {e}"))?;
     Ok((
         crate::patch::sha256_hex(&run),
         crate::patch::sha256_hex(&patch),
+        crate::patch::sha256_hex(&data_pack),
     ))
 }
 
-/// Verify that the working `client/` binaries match the pristine + patch pipeline.
+/// Verify that the working `client/` binaries/data match the pristine + patch pipeline.
 pub fn check_patched_client(root: &Path) -> Result<(), String> {
     let (run, patch) = build_patched_client(root)?;
+    let data_pack = build_patched_data_pack(root)?;
     let client = root.join("client");
     let run_now = fs::read(client.join("DAL.run")).map_err(|e| format!("read DAL.run: {e}"))?;
     let patch_now =
         fs::read(client.join("DALPatch.run")).map_err(|e| format!("read DALPatch.run: {e}"))?;
+    let pack_now = fs::read(client.join("PACK").join("DATA_PACK.DRP"))
+        .map_err(|e| format!("read PACK/DATA_PACK.DRP: {e}"))?;
     if run_now != run {
         return Err("client/DAL.run does not match the reproducible patch pipeline".into());
     }
     if patch_now != patch {
         return Err("client/DALPatch.run does not match the reproducible patch pipeline".into());
+    }
+    if pack_now != data_pack {
+        return Err(
+            "client/PACK/DATA_PACK.DRP does not match the reproducible patch pipeline".into(),
+        );
     }
     Ok(())
 }

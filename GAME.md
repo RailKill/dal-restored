@@ -76,6 +76,8 @@ Effect: every hero entry that is not already owned becomes default-owned, so Sei
 
 `PACK\DATA_PACK.DRP` stores each category-0 unit record as a length-prefixed display-name string, then the flags dword at `record_start + 4 + name_len` (for `[P] ...` records `name_len` includes the NUL; for Glam/Golsagh the display-name string is empty/length 0). MyInfo/hero-select (`FUN_0044D520` / `FUN_0043CF00`) require `(flags & 0x10) != 0`, `(flags & 0x40000000) == 0`, and `FUN_0040DDb0(resource) == 0` (display-name dedupe). The 12 hidden heroes had `0x40000000` set on their primary unit record, so they were skipped; clearing bit 30 makes them pass the filter.
 
+**Pristine original:** `tools/pristine/DATA_PACK.DRP` (unpatched, SHA-256 `ef78c9ef07007623350e…`). The 12 flag edits and trailing MD5 recompute are applied reproducibly by `xtask/src/patch.rs` (`cargo xtask patch`); output SHA-256 `cee6155fe621cbfdb2e6e69cb771a0b37a2d1e76d6ecc9644961e7dfd228de90`.
+
 **Data-file integrity check:** `FUN_0047A580` → `FUN_004D9C70` validates content files with a trailing 16-byte MD5 digest: the last 16 bytes of `DATA_PACK.DRP` must equal MD5 of every preceding byte (file bytes `[0 : len-16]`). Editing `DATA_PACK.DRP` without recomputing those final 16 bytes makes startup fail with the dialog `Wrong data file (DNL_DATA.DRD)` (message id `0x18`) and exit. Recompute the tail after any `DATA_PACK.DRP` edit.
 
 All 12 flag dwords below were patched in place (clear bit 30 `0x40000000`, set bit 31 `0x80000000` default-owned; same-length 4-byte edits) and the trailing MD5 was recomputed:

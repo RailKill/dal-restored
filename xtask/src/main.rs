@@ -101,13 +101,16 @@ fn run() -> Result<(), String> {
             if check {
                 check_patched_client(&root)?;
                 let (run, patch) = build_patched_client(&root)?;
-                println!("DAL.run       {}", patch::sha256_hex(&run));
-                println!("DALPatch.run  {}", patch::sha256_hex(&patch));
-                println!("client binaries match the reproducible patch pipeline");
+                let data_pack = patch::build_patched_data_pack(&root)?;
+                println!("DAL.run            {}", patch::sha256_hex(&run));
+                println!("DALPatch.run       {}", patch::sha256_hex(&patch));
+                println!("PACK/DATA_PACK.DRP {}", patch::sha256_hex(&data_pack));
+                println!("client files match the reproducible patch pipeline");
             } else {
-                let (run_sha, patch_sha) = write_patched_client(&root)?;
-                println!("wrote client/DAL.run       {run_sha}");
-                println!("wrote client/DALPatch.run  {patch_sha}");
+                let (run_sha, patch_sha, pack_sha) = write_patched_client(&root)?;
+                println!("wrote client/DAL.run            {run_sha}");
+                println!("wrote client/DALPatch.run       {patch_sha}");
+                println!("wrote client/PACK/DATA_PACK.DRP {pack_sha}");
             }
             Ok(())
         }
