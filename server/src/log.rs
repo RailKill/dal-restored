@@ -76,6 +76,58 @@ macro_rules! logf {
     ($($arg:tt)*) => { $crate::log::log(&format!($($arg)*)) };
 }
 
+/// Extract the service tag from a formatted log line, e.g.
+/// `[22:29:49.798] [world] >> pushing channel list` -> `Some("world")`.
+/// Used by the admin log subscription to keep `dal_all`'s shared log bus
+/// from sending every service's lines to every admin endpoint.
+pub fn line_service(line: &str) -> Option<&'static str> {
+    let message = if let Some(end) = line.find("] ") {
+        let candidate = line.strip_prefix('[').map(|rest| &rest[..end.saturating_sub(1)]);
+        if candidate.is_some_and(|c| c.contains(':') || c.contains('.')) {
+            &line[end + 2..]
+        } else {
+            line
+        }
+    } else {
+        line
+    };
+    for service in ["login", "world", "game", "patch"] {
+        if message.starts_with(&format!("[{service}] ")) {
+            return Some(service);
+        }
+    }
+    if let Some(rest) = message.strip_prefix("[init] ") {
+        for service in ["login", "world", "game"] {
+            if rest.starts_with(&format!("{service} ")) {
+                return Some(service);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_service;
+
+    #[test]
+    fn extracts_service_tag_from_log_lines() {
+        assert_eq!(
+            line_service("[22:29:49.798] [world] >> pushing channel list (1004) #1"),
+            Some("world")
+        );
+        assert_eq!(
+            line_service("[22:29:49.798]   --> SEND opcode=1004 (0x3EC) len=570"),
+            None
+        );
+        assert_eq!(
+            line_service(r#"[22:29:46.900] [init] world listening on 0.0.0.0:10001"#),
+            Some("world")
+        );
+        assert_eq!(line_service("[login] connection from 127.0.0.1"), Some("login"));
+    }
+}
+
 /// Render `data` as an offset/hex/ASCII dump, one line per 16 bytes.
 ///
 /// Column layout matches the Python mock's `hexdump`: `0000  aa bb .. |ascii|`.

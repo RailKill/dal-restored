@@ -63,9 +63,14 @@ pub const OP_ROOM_MEMBER_LIST: u16 = 3036; // 0xBDC
 /// (`FUN_00403900`). NOT the lobby room list.
 pub const OP_ROOM_USER_LIST: u16 = 3037; // 0xBDD
 /// Server -> client: chat user list (channel word + 30 x 0x11-byte names into
-/// the chat window). Sent on 2005 (lobby join) and as the reply to 2039
-/// (chat user-list refresh); never part of the 2006 room-join reply.
+/// the chat window). Sent on 2005 (lobby join), broadcast to every connected
+/// player on lobby join/leave, and as the reply to 2039 (chat user-list
+/// refresh); never part of the 2006 room-join reply.
 pub const OP_CHAT_USER_LIST_RES: u16 = 3039; // 0xBDF
+/// Server -> client: kicked/removed-from-room notice. Payload `[1][0]` then
+/// the removed character's NUL-terminated ANSI name at `+0x02`; the client
+/// stores the name at `app+0x7218` and leaves the room page to the lobby.
+pub const OP_ROOM_KICK: u16 = 3038; // 0xBDE
 /// Client -> server: lobby room-list request. Payload: `[u16 filter]`
 /// (0 = All List, 1 = Waiting Room List) + `[u16 page]` (0-based). Sent on
 /// lobby entry and by the Prev/Next page buttons.
@@ -211,6 +216,11 @@ pub const OP_RESULT_REQ: u16 = 1069; // 0x42D
 /// Server -> client: result-screen go; `payload[0] == 0` -> full player-slot
 /// update + phase 3, `payload[0] == 0x19` -> phase 4 (exit-ready render).
 pub const OP_RESULT_GO: u16 = 1070; // 0x42E
+/// Server -> client: restrict chat (shows MSG_CHAT_MGR_CHAT_OFF and blocks
+/// local sends while app+0x7F24 == 1). Registered size 4; payload ignored.
+pub const OP_CHAT_RESTRICT: u16 = 1071; // 0x42F
+/// Server -> client: lift chat restriction (MSG_CHAT_MGR_CHAT_ON).
+pub const OP_CHAT_UNRESTRICT: u16 = 1072; // 0x430
 
 // --- waiting-room roster ---------------------------------------------------
 
@@ -247,6 +257,13 @@ pub const OP_QUICK_JOIN_RES: u16 = 3018; // 0xBCA
 pub const OP_MODIFY_ROOM_REQ: u16 = 2040; // 0x7F8
 /// Server -> client: modify room ack, 2 B `[result][reason]`.
 pub const OP_MODIFY_ROOM_RES: u16 = 3040; // 0xBE0
+
+/// Server -> client: waiting-room player ban/exit notice (1018 / 0x3FA).
+/// Payload: `u16` slot index LE. On the room page: if the slot matches the
+/// local player it leaves the room; otherwise the client shows
+/// `MSG_WAITROOM_EXIT_PLAYER` ("%s is banned by host.") using that slot's
+/// roster nickname.
+pub const OP_ROOM_PLAYER_BAN: u16 = 1018; // 0x3FA
 
 /// Server -> client: waiting-room roster block (973 B). Handler
 /// `FUN_00450B90` case `0x3EF` copies the raw payload verbatim to

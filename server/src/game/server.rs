@@ -9,7 +9,7 @@ use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use serde_json::{json, Value};
@@ -23,17 +23,20 @@ use crate::net;
 use crate::protocol::credentials;
 use crate::protocol::payload::{self, Character};
 use crate::protocol::{
-    OP_CHALLENGE, OP_CHANGE_TEAM_REQ, OP_CHANGE_TEAM_RES, OP_CHAT_USER_LIST_REFRESH_REQ,
-    OP_CHAT_USER_LIST_RES, OP_CLOSE_SLOT_REQ, OP_CLOSE_SLOT_RES, OP_ENTER_LOBBY_RES,
+    OP_CHALLENGE, OP_CHANGE_TEAM_REQ, OP_CHANGE_TEAM_RES, OP_CHAT_RESTRICT,
+    OP_CHAT_UNRESTRICT, OP_CHAT_USER_LIST_REFRESH_REQ, OP_CHAT_USER_LIST_RES, OP_CLOSE_SLOT_REQ,
+    OP_CLOSE_SLOT_RES, OP_ENTER_LOBBY_RES,
     OP_GAME_ENTER_ACK, OP_GAME_EXIT_REQ, OP_GAME_EXIT_RES, OP_GAME_REDIRECT, OP_GAME_START_REQ,
     OP_GAME_START_RES, OP_GENERAL_CHAT, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES,
     OP_HERO_SELECT_REQ, OP_HERO_SELECT_RES, OP_HERO_STATE, OP_KEY_EXCHANGE, OP_LOADING_COMPLETE,
     OP_LOAD_GAME, OP_LOBBY_EXIT_REQ, OP_LOBBY_EXIT_RES, OP_LOBBY_JOIN_REQ, OP_LOCAL_SLOT_LATCH,
     OP_MAP_SELECT_REQ, OP_MAP_SELECT_RES, OP_MODIFY_ROOM_REQ, OP_MODIFY_ROOM_RES, OP_PLAYER_INFO,
+    OP_PLAYER_LEAVE,
     OP_QUICK_JOIN_REQ, OP_QUICK_JOIN_RES, OP_READY_REQ, OP_RESULT_DATA, OP_RESULT_GO,
     OP_RESULT_REQ, OP_RESULT_SUBMIT, OP_ROOM_CONTENT_REQ, OP_ROOM_CREATE_REQ, OP_ROOM_CREATE_RES,
-    OP_ROOM_JOIN_REQ, OP_ROOM_JOIN_RES, OP_ROOM_LIST_REQ, OP_ROOM_MEMBER_LIST, OP_ROOM_ROSTER,
-    OP_ROOM_ROW_TABLE, OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT, OP_TIME_LIMIT_REQ,
+    OP_ROOM_JOIN_REQ, OP_ROOM_JOIN_RES, OP_ROOM_LIST_REQ, OP_ROOM_MEMBER_LIST,
+    OP_ROOM_PLAYER_BAN, OP_ROOM_ROSTER, OP_ROOM_ROW_TABLE, OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT,
+    OP_TIME_LIMIT_REQ,
     OP_TIME_LIMIT_RES, OP_TUTORIAL_CANCEL, OP_TUTORIAL_REQ, OP_WAITING_ROOM_LIST,
 };
 use crate::random;
@@ -48,6 +51,18 @@ pub const DEFAULT_ADMIN_PORT: u16 = 11003;
 const ROOM_UPDATE_DELAY: Duration = Duration::from_millis(100);
 /// Gap between the 3025 init and the 3009 entry signal.
 const ENTER_DELAY: Duration = Duration::from_millis(100);
+/// Hero-selection phase timeout; players who have not picked by then are
+/// assigned a random hero.
+const HERO_SELECT_TIMEOUT: Duration = Duration::from_secs(65);
+/// Loading-screen deadline after 1020; players that do not send 1011 are
+/// dropped from the match and remaining loaded players are released.
+const LOADING_TIMEOUT: Duration = Duration::from_secs(60);
+/// Chat rate limit / anti-spam settings.
+const CHAT_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+const CHAT_SPAM_WINDOW: Duration = Duration::from_secs(5);
+const CHAT_SPAM_STRIKES: u8 = 3;
+const CHAT_MUTE_DURATION: Duration = Duration::from_secs(60);
+const CHAT_MAX_MESSAGE_BYTES: usize = 200;
 
 const WAITING_ROOM_PAGES: u16 = 99;
 const WAITING_ROOM_ROWS_PER_PAGE: u16 = 10;
@@ -86,6 +101,16 @@ struct Room {
     ready: [u8; payload::ROSTER_SLOTS],
     closed: [bool; payload::ROSTER_SLOTS],
     hero_hashes: [u32; 12],
+    /// Serialized per-game state for the current match.
+    hero_picks: [u32; payload::ROSTER_SLOTS],
+    hero_phase_active: bool,
+    hero_phase_id: u64,
+    loading_progress: [f32; payload::ROSTER_SLOTS],
+    loading_done: [bool; payload::ROSTER_SLOTS],
+    loading_active: bool,
+    entry_sent: bool,
+    /// account_id -> host client_id that issued the kick; cleared when the host changes.
+    banned_accounts: HashMap<i64, u64>,
     /// 1 = waiting, 2 = playing
     status: u16,
 }
@@ -117,6 +142,14 @@ impl Room {
             ready: [0u8; payload::ROSTER_SLOTS],
             closed: [false; payload::ROSTER_SLOTS],
             hero_hashes: [0u32; 12],
+            hero_picks: [0u32; payload::ROSTER_SLOTS],
+            hero_phase_active: false,
+            hero_phase_id: 0,
+            loading_progress: [0.0f32; payload::ROSTER_SLOTS],
+            loading_done: [false; payload::ROSTER_SLOTS],
+            loading_active: false,
+            entry_sent: false,
+            banned_accounts: HashMap::new(),
             status: 1,
         }
     }
@@ -151,6 +184,7 @@ impl Room {
     }
 
     fn refresh_host(&mut self) {
+        let old_host = self.host_client;
         if let Some(host) = self.host_client {
             if let Some(slot) = self.slot_of(host) {
                 self.info.host_slot = slot as u8;
@@ -166,6 +200,25 @@ impl Room {
             .and_then(|id| self.slot_of(id))
             .map(|s| s as u8)
             .unwrap_or(0);
+        if old_host != self.host_client {
+            self.banned_accounts.clear();
+        }
+    }
+
+    fn is_banned(&self, account_id: i64) -> bool {
+        let Some(host) = self.host_client else {
+            return false;
+        };
+        self.banned_accounts.get(&account_id) == Some(&host)
+    }
+
+    fn valid_map_for_mode(mode: u8, map_id: u16) -> bool {
+        match mode {
+            0 => matches!(map_id, 0 | 1 | 2),
+            1 => matches!(map_id, 5 | 6 | 7),
+            2 => map_id == 1000,
+            _ => false,
+        }
     }
 
     fn add_member(&mut self, member: MemberInfo) -> Option<usize> {
@@ -224,7 +277,9 @@ impl Room {
             rank_max: self.info.rank_lock_to as u32,
             has_password: !self.info.password.is_empty(),
             mode: self.info.mode,
-            is_random_team: self.info.is_random_team,
+            // PVP-only preference: preserve it internally across mode
+            // switches, but do not advertise/apply it in PVM.
+            is_random_team: self.info.mode == 0 && self.info.is_random_team,
         }
     }
 
@@ -237,7 +292,11 @@ impl Room {
                     .unwrap_or_else(|| Character::new(""))
             })
             .collect();
-        let mut roster = payload::roster_block(&players, true, &self.info);
+        let mut wire_info = self.info.clone();
+        if wire_info.mode != 0 {
+            wire_info.is_random_team = false;
+        }
+        let mut roster = payload::roster_block(&players, true, &wire_info);
         let mut state = vec![0u8; payload::ROSTER_SLOTS * 5];
         let max = self.max_players();
         for index in 0..payload::ROSTER_SLOTS {
@@ -352,8 +411,8 @@ fn default_map_for_mode(mode: u8, fallback: u16) -> u16 {
         1 => 5,
         2 => 1000,
         _ => {
-            if fallback <= 4 {
-                fallback // 0 = Random Map by default; --map-id can force 1..4
+            if fallback <= 2 {
+                fallback // 0 = Random Map by default; --map-id can force 1/2
             } else {
                 0
             }
@@ -404,10 +463,30 @@ fn apply_map_rules(room: &mut payload::RoomInfo, map_id: u16) {
     room.camp = camp;
 }
 
+#[derive(Clone, Copy)]
+struct RoomListView {
+    filter: u16,
+    page: u16,
+}
+
 struct ClientEntry {
     stream: Arc<Mutex<TcpStream>>,
     username: String,
     character_name: String,
+    token: [u8; 16],
+    /// Set when a new match starts so the session thread clears its per-game
+    /// latches before processing its next packet (needed for non-host and
+    /// timed-out players that may not send 2016).
+    reset_game_state: bool,
+    /// Last room-list tab/page this client requested (1005), used to push
+    /// unsolicited 1006 refreshes only when the visible page changed.
+    room_list_view: Option<RoomListView>,
+    /// Last 1006 body sent for `room_list_view`, to avoid redundant pushes.
+    room_list_last: Vec<u8>,
+    chat_last_at: Option<Instant>,
+    chat_spam_window_start: Option<Instant>,
+    chat_spam_strikes: u8,
+    chat_muted_until: Option<Instant>,
 }
 
 struct ServerState {
@@ -432,6 +511,429 @@ fn client_stream(state: &ServerState, client_id: u64) -> Option<Arc<Mutex<TcpStr
         .unwrap()
         .get(&client_id)
         .map(|c| Arc::clone(&c.stream))
+}
+
+fn client_connection(
+    state: &ServerState,
+    client_id: u64,
+) -> Option<(Arc<Mutex<TcpStream>>, [u8; 16])> {
+    state
+        .clients
+        .lock()
+        .unwrap()
+        .get(&client_id)
+        .map(|c| (Arc::clone(&c.stream), c.token))
+}
+
+fn valid_room_mode(mode: u8) -> bool {
+    mode <= 1
+}
+
+/// Active rank restriction when both bounds are valid `1..=100` and ordered.
+/// Zero/zero or any invalid range means no restriction.
+fn rank_lock_range(from: u16, to: u16) -> Option<(u16, u16)> {
+    if from == 0 || to == 0 || from > to || from > 100 || to > 100 {
+        None
+    } else {
+        Some((from, to))
+    }
+}
+
+fn rank_allowed(from: u16, to: u16, rank: u16) -> bool {
+    match rank_lock_range(from, to) {
+        Some((lo, hi)) => rank >= lo && rank <= hi,
+        None => true,
+    }
+}
+
+fn chat_name_field(name: &str) -> [u8; 17] {
+    let mut field = [0u8; 17];
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(16);
+    field[..len].copy_from_slice(&bytes[..len]);
+    field
+}
+
+/// Extract a validated NUL-terminated chat message at `msg_offset`. Rejects
+/// oversized, unterminated, empty, or control-character payloads.
+fn extract_chat_message(payload: &[u8], msg_offset: usize) -> Option<Vec<u8>> {
+    if payload.len() < msg_offset + 1 {
+        return None;
+    }
+    let rest = &payload[msg_offset..];
+    if rest.len() > CHAT_MAX_MESSAGE_BYTES + 1 {
+        return None;
+    }
+    let nul = rest.iter().position(|&b| b == 0)?;
+    if nul == 0 || nul > CHAT_MAX_MESSAGE_BYTES {
+        return None;
+    }
+    if rest[nul + 1..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let message = &rest[..nul];
+    if message.iter().any(|&b| b < 0x20) {
+        return None;
+    }
+    if message.iter().all(|&b| b == b' ') {
+        return None;
+    }
+    Some(message.to_vec())
+}
+
+fn parse_general_chat(payload: &[u8]) -> Option<Vec<u8>> {
+    // [name;17 bytes][message; NUL-terminated]; name is ignored/rewritten by
+    // the server so long client names cannot bypass validation.
+    if payload.len() < 18 {
+        return None;
+    }
+    extract_chat_message(payload, 17)
+}
+
+fn parse_team_chat(payload: &[u8]) -> Option<Vec<u8>> {
+    // [u16 channel][name;17 bytes][message; NUL-terminated]; channel/name are
+    // rewritten from authenticated session/room state.
+    if payload.len() < 20 {
+        return None;
+    }
+    extract_chat_message(payload, 19)
+}
+
+fn build_general_chat(name: &str, message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17 + message.len() + 1);
+    out.extend_from_slice(&chat_name_field(name));
+    out.extend_from_slice(message);
+    out.push(0);
+    out
+}
+
+fn build_team_chat(channel: u16, name: &str, message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + 17 + message.len() + 1);
+    out.extend_from_slice(&channel.to_le_bytes());
+    out.extend_from_slice(&chat_name_field(name));
+    out.extend_from_slice(message);
+    out.push(0);
+    out
+}
+
+/// Returns `(allowed, optional_notice_opcode)`; mutates rate-limit/mute state.
+fn chat_gate(state: &ServerState, client_id: u64) -> (bool, Option<u16>) {
+    let now = Instant::now();
+    let mut allowed = false;
+    let mut notice = None;
+    let mut clients = state.clients.lock().unwrap();
+    if let Some(entry) = clients.get_mut(&client_id) {
+        let mut muted = false;
+        if let Some(until) = entry.chat_muted_until {
+            if now < until {
+                muted = true;
+            } else {
+                entry.chat_muted_until = None;
+                notice = Some(OP_CHAT_UNRESTRICT);
+            }
+        }
+        if !muted {
+            let too_fast = entry
+                .chat_last_at
+                .is_some_and(|last| now.duration_since(last) < CHAT_MIN_INTERVAL);
+            if too_fast {
+                let expired_window = entry
+                    .chat_spam_window_start
+                    .is_some_and(|start| now.duration_since(start) > CHAT_SPAM_WINDOW);
+                if entry.chat_spam_window_start.is_none() || expired_window {
+                    entry.chat_spam_window_start = Some(now);
+                    entry.chat_spam_strikes = 1;
+                } else {
+                    entry.chat_spam_strikes = entry.chat_spam_strikes.saturating_add(1);
+                }
+                if entry.chat_spam_strikes >= CHAT_SPAM_STRIKES {
+                    entry.chat_muted_until = Some(now + CHAT_MUTE_DURATION);
+                    entry.chat_spam_strikes = 0;
+                    entry.chat_spam_window_start = None;
+                    notice = Some(OP_CHAT_RESTRICT);
+                }
+            } else {
+                entry.chat_last_at = Some(now);
+                allowed = true;
+            }
+        }
+    }
+    (allowed, notice)
+}
+
+fn mark_room_game_reset(state: &ServerState, room_index: u16) {
+    let ids: Vec<u64> = {
+        let rooms = state.rooms.lock().unwrap();
+        rooms
+            .get(room_index)
+            .map(Room::member_client_ids)
+            .unwrap_or_default()
+    };
+    let mut clients = state.clients.lock().unwrap();
+    for id in ids {
+        if let Some(entry) = clients.get_mut(&id) {
+            entry.reset_game_state = true;
+        }
+    }
+}
+
+fn hero_display_hashes(room: &Room) -> [u32; 12] {
+    let mut display = [0u32; 12];
+    for &slot in &room.occupied_slots() {
+        let pick = room.hero_picks[slot];
+        if pick >= 2 {
+            display[slot] = pick;
+        } else if pick == 1 {
+            display[slot] = 1;
+        }
+    }
+    display
+}
+
+/// Resolve concrete heroes for every occupied slot. Explicit picks (>=2) are
+/// kept; explicit Random (1) and timed-out/unpicked (0) get a random distinct
+/// hero from their team pool. `display` keeps 1 for random/auto-random slots
+/// so the 1019 packet preserves the client's Random marker before 1020.
+fn resolve_hero_picks(room: &Room) -> ([u32; 12], [u32; 12]) {
+    let occupied = room.occupied_slots();
+    let mut resolved = [0u32; 12];
+    let mut display = [0u32; 12];
+    let mut used: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    for &slot in &occupied {
+        let pick = room.hero_picks[slot];
+        if pick >= 2 {
+            resolved[slot] = pick;
+            display[slot] = pick;
+            let team = (room.teams[slot] & 1) as usize;
+            if !used[team].contains(&pick) {
+                used[team].push(pick);
+            }
+        } else {
+            display[slot] = 1;
+        }
+    }
+    let rnd = random::bytes(2);
+    for &slot in &occupied {
+        if resolved[slot] >= 2 {
+            continue;
+        }
+        let team = (room.teams[slot] & 1) as usize;
+        let pool = payload::hero_pool_for_team(team as u8);
+        let seed = rnd[team] as usize + slot * 7;
+        let mut chosen = pool[seed % pool.len()];
+        for step in 0..pool.len() {
+            let hash = pool[(seed + step) % pool.len()];
+            if !used[team].contains(&hash) {
+                chosen = hash;
+                break;
+            }
+        }
+        used[team].push(chosen);
+        resolved[slot] = chosen;
+    }
+    (resolved, display)
+}
+
+/// Finish the hero-selection phase: resolve all picks, broadcast the final
+/// 1019 marker state, then send 1003 redirect + 1020 load-game to every room
+/// member. Returns false if the phase is no longer active / wrong generation.
+fn finalize_hero_selection(
+    state: &Arc<ServerState>,
+    room_index: u16,
+    expected_phase_id: Option<u64>,
+    force_timeout: bool,
+) -> bool {
+    let Some((resolved, display, members, timed_out, phase_id)) = ({
+        let mut rooms = state.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_index) else {
+            return false;
+        };
+        if !room.hero_phase_active {
+            return false;
+        }
+        if let Some(id) = expected_phase_id {
+            if room.hero_phase_id != id {
+                return false;
+            }
+        }
+        let occupied = room.occupied_slots();
+        let all_picked =
+            !occupied.is_empty() && occupied.iter().all(|&slot| room.hero_picks[slot] != 0);
+        if !force_timeout && !all_picked {
+            return false;
+        }
+        let (resolved, display) = resolve_hero_picks(room);
+        room.hero_hashes = resolved;
+        room.hero_phase_active = false;
+        room.loading_active = true;
+        room.loading_progress = [0.0f32; payload::ROSTER_SLOTS];
+        room.loading_done = [false; payload::ROSTER_SLOTS];
+        room.entry_sent = false;
+        let phase_id = room.hero_phase_id;
+        let members = room.member_client_ids();
+        Some((resolved, display, members, !all_picked, phase_id))
+    }) else {
+        return false;
+    };
+    let states = [0u8; 12];
+    let display_payload = payload::hero_state(&display, &states);
+    broadcast_to_room(state, room_index, OP_HERO_STATE, &display_payload, None);
+    let load_payload = payload::hero_state(&resolved, &states);
+    for client_id in members {
+        if let Some((stream, token)) = client_connection(state, client_id) {
+            let _ = send_shared(
+                &stream,
+                OP_GAME_REDIRECT,
+                &payload::game_redirect_with_token(&state.common.ip, &token),
+            );
+            let _ = send_shared(&stream, OP_LOAD_GAME, &load_payload);
+        }
+    }
+    log::log(&format!(
+        "[game] >> hero-select complete room={room_index} timeout={timed_out} resolved={resolved:?}"
+    ));
+    spawn_loading_timeout(Arc::clone(state), room_index, phase_id);
+    true
+}
+
+fn spawn_hero_timeout(state: Arc<ServerState>, room_index: u16, phase_id: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(HERO_SELECT_TIMEOUT);
+        if finalize_hero_selection(&state, room_index, Some(phase_id), true) {
+            log::log(&format!(
+                "[game] >> hero-select timeout for room={room_index} phase={phase_id}"
+            ));
+        }
+    });
+}
+
+fn spawn_loading_timeout(state: Arc<ServerState>, room_index: u16, phase_id: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(LOADING_TIMEOUT);
+        handle_loading_timeout(&state, room_index, phase_id);
+    });
+}
+
+/// Loading timeout policy: remove slots that never sent 1011, notify remaining
+/// players via 1022, then release the remaining loaded players.
+fn handle_loading_timeout(state: &ServerState, room_index: u16, phase_id: u64) {
+    let (removed, room_removed) = {
+        let mut rooms = state.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_index) else {
+            return;
+        };
+        if room.status != 2
+            || room.hero_phase_id != phase_id
+            || !room.loading_active
+            || room.entry_sent
+        {
+            return;
+        }
+        let pending: Vec<usize> = room
+            .occupied_slots()
+            .into_iter()
+            .filter(|&slot| !room.loading_done[slot])
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut removed = Vec::new();
+        for slot in pending {
+            if let Some(member) = room.slots[slot].take() {
+                room.ready[slot] = 0;
+                room.teams[slot] = default_slot_team(slot, &room.info);
+                room.closed[slot] = true;
+                removed.push((member.client_id, slot, member.character));
+            }
+        }
+        room.refresh_host();
+        let room_removed = if room.member_count() == 0 {
+            rooms.remove(room_index);
+            true
+        } else {
+            false
+        };
+        (removed, room_removed)
+    };
+    if removed.is_empty() {
+        return;
+    }
+    log::log(&format!(
+        "[game] >> loading timeout room={room_index} phase={phase_id} dropped_slots={:?}",
+        removed.iter().map(|(_, slot, _)| *slot).collect::<Vec<_>>()
+    ));
+    for (client_id, slot, character) in &removed {
+        if let Some(stream) = client_stream(state, *client_id) {
+            let wire = character.to_wire();
+            let ack = payload::game_exit_ack(&wire.guild_name, &wire);
+            let _ = send_shared(&stream, OP_GAME_EXIT_RES, &ack);
+        }
+        if !room_removed {
+            let body = (*slot as u16).to_le_bytes();
+            broadcast_to_room(state, room_index, OP_PLAYER_LEAVE, &body, None);
+        }
+    }
+    if !room_removed {
+        broadcast_room(state, room_index, None);
+        maybe_release_game_entry(state, room_index);
+    }
+    refresh_room_lists(state);
+}
+
+/// Release all players from the loading screen only after every occupied
+/// slot has sent 1011. Each client gets presence + its own local-slot latch +
+/// 1012 loading-complete together.
+fn maybe_release_game_entry(state: &ServerState, room_index: u16) {
+    let Some((members, hashes, room_state)) = ({
+        let mut rooms = state.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_index) else {
+            return;
+        };
+        if room.status != 2
+            || !room.loading_active
+            || room.entry_sent
+            || room.hero_phase_active
+        {
+            return;
+        }
+        let occupied = room.occupied_slots();
+        if occupied.is_empty() || !occupied.iter().all(|&slot| room.loading_done[slot]) {
+            return;
+        }
+        room.entry_sent = true;
+        room.loading_active = false;
+        let (_, state_payload) = room.build_payloads();
+        let mut hashes = [0u32; 12];
+        for &slot in &occupied {
+            hashes[slot] = if room.hero_hashes[slot] >= 2 {
+                room.hero_hashes[slot]
+            } else {
+                0x5FC2_B39A
+            };
+        }
+        let members: Vec<(u64, usize)> = occupied
+            .iter()
+            .filter_map(|&slot| room.slots[slot].as_ref().map(|m| (m.client_id, slot)))
+            .collect();
+        Some((members, hashes, state_payload))
+    }) else {
+        return;
+    };
+    let states = [0u8; 12];
+    let presence = payload::hero_state(&hashes, &states);
+    for (client_id, slot) in members {
+        if let Some(stream) = client_stream(state, client_id) {
+            let _ = send_shared(&stream, OP_HERO_STATE, &presence);
+            if !room_state.is_empty() {
+                let _ = send_shared(&stream, OP_SLOT_STATE, &room_state);
+            }
+            let _ = send_shared(&stream, OP_LOCAL_SLOT_LATCH, &(slot as u16).to_le_bytes());
+            let _ = send_shared(&stream, OP_LOADING_COMPLETE, &0u16.to_le_bytes());
+        }
+    }
+    log::log(&format!(
+        "[game] >> all players loaded; entering game room={room_index}"
+    ));
 }
 
 fn connected_character_names(state: &ServerState) -> Vec<String> {
@@ -497,6 +999,40 @@ fn broadcast_to_room(
     }
 }
 
+fn broadcast_to_room_team(
+    state: &ServerState,
+    room_index: u16,
+    team: u8,
+    opcode: u16,
+    body: &[u8],
+    exclude: Option<u64>,
+) {
+    let members: Vec<u64> = {
+        let rooms = state.rooms.lock().unwrap();
+        rooms
+            .get(room_index)
+            .map(|room| {
+                room.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, member)| {
+                        let member = member.as_ref()?;
+                        ((room.teams[slot] & 1) == (team & 1)).then_some(member.client_id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for client_id in members {
+        if Some(client_id) == exclude {
+            continue;
+        }
+        if let Some(stream) = client_stream(state, client_id) {
+            let _ = send_shared(&stream, opcode, body);
+        }
+    }
+}
+
 fn broadcast_all(state: &ServerState, opcode: u16, body: &[u8]) {
     let streams: Vec<Arc<Mutex<TcpStream>>> = state
         .clients
@@ -510,28 +1046,93 @@ fn broadcast_all(state: &ServerState, opcode: u16, body: &[u8]) {
     }
 }
 
+fn broadcast_chat_user_list(state: &ServerState) {
+    let names = connected_character_names(state);
+    broadcast_all(
+        state,
+        OP_CHAT_USER_LIST_RES,
+        &payload::chat_user_list(1, &names),
+    );
+}
+
+fn build_room_list(rooms: &WaitingRoomStore, filter: u16, page: u16) -> (Vec<u8>, usize) {
+    if filter == 1 {
+        let waiting = rooms.waiting_rooms();
+        let start = page as usize * WAITING_ROOM_ROWS_PER_PAGE as usize;
+        let visible = waiting.len().saturating_sub(start).min(10);
+        (payload::waiting_room_filtered_page(page, &waiting), visible)
+    } else {
+        let rows = rooms.page(page);
+        let visible = rows.iter().filter(|row| row.is_some()).count();
+        (payload::waiting_room_page(page, &rows), visible)
+    }
+}
+
+/// Push a fresh 1006 only to clients whose stored tab/page body actually
+/// changed. A new room on page 0 therefore refreshes page-0 viewers, while a
+/// viewer on page 1 (whose 10 rows are unchanged) receives nothing.
+fn refresh_room_lists(state: &ServerState) {
+    let sends: Vec<(Arc<Mutex<TcpStream>>, Vec<u8>)> = {
+        let rooms = state.rooms.lock().unwrap();
+        let mut clients = state.clients.lock().unwrap();
+        let mut sends = Vec::new();
+        for client in clients.values_mut() {
+            let Some(view) = client.room_list_view else {
+                continue;
+            };
+            let (body, _) = build_room_list(&rooms, view.filter, view.page);
+            if body != client.room_list_last {
+                client.room_list_last = body.clone();
+                sends.push((Arc::clone(&client.stream), body));
+            }
+        }
+        sends
+    };
+    for (stream, body) in sends {
+        let _ = send_shared(&stream, OP_WAITING_ROOM_LIST, &body);
+    }
+}
+
 fn leave_room(state: &ServerState, client_id: u64, room_index: u16) {
-    let remove_room = {
+    let (outcome, left_slot): (Option<bool>, Option<u16>) = {
         let mut rooms = state.rooms.lock().unwrap();
         if let Some(room) = rooms.get_mut(room_index) {
-            room.remove_member(client_id);
-            if room.member_count() == 0 {
-                rooms.remove(room_index);
-                true
+            let slot = room.slot_of(client_id).map(|s| s as u16);
+            if room.remove_member(client_id) {
+                if room.member_count() == 0 {
+                    rooms.remove(room_index);
+                    (Some(true), None) // room removed
+                } else {
+                    // Keep status unchanged: a started match remains PLAYING
+                    // (not joinable / not reverted to WAITING) even if one
+                    // player leaves or disconnects.
+                    (Some(false), slot) // room kept, members remain
+                }
             } else {
-                room.status = 1;
-                false
+                (None, None) // not a member (e.g. stale room_index after kick)
             }
         } else {
-            false
+            (None, None)
         }
     };
-    if !remove_room {
-        broadcast_room(state, room_index, None);
-    } else {
-        log::log(&format!(
+    match outcome {
+        Some(true) => log::log(&format!(
             "[game] >> room {room_index} removed: last player left"
-        ));
+        )),
+        Some(false) => {
+            if let Some(slot) = left_slot {
+                // Room page uses 1022 (0x3FE) to print MSG_WAITROOM_LEAVE_PLAYER;
+                // gameplay/loading/hero-select use it to mark the slot left.
+                let body = slot.to_le_bytes();
+                broadcast_to_room(state, room_index, OP_PLAYER_LEAVE, &body, None);
+            }
+            broadcast_room(state, room_index, None);
+            maybe_release_game_entry(state, room_index);
+        }
+        None => {}
+    }
+    if outcome.is_some() {
+        refresh_room_lists(state);
     }
 }
 
@@ -581,14 +1182,12 @@ struct GameSession {
     client_id: u64,
     account_id: i64,
     username: String,
-    token: [u8; 16],
     character: Option<CharacterRecord>,
     room_index: Option<u16>,
-    hero_hashes: [u32; 12],
     entered: bool,
-    entry_pair_sent: bool,
     gameplay_ready_sent: bool,
     gameplay_confirm_sent: bool,
+    result_reply_sent: bool,
     debug_protocol: bool,
 }
 
@@ -634,10 +1233,9 @@ impl GameSession {
 
     fn reset_game_latches(&mut self) {
         self.entered = false;
-        self.entry_pair_sent = false;
         self.gameplay_ready_sent = false;
         self.gameplay_confirm_sent = false;
-        self.hero_hashes = [0u32; 12];
+        self.result_reply_sent = false;
     }
 }
 
@@ -766,6 +1364,14 @@ fn run_session(
             stream: Arc::clone(write_stream),
             username: username.clone(),
             character_name: String::new(),
+            token,
+            reset_game_state: false,
+            room_list_view: None,
+            room_list_last: Vec::new(),
+            chat_last_at: None,
+            chat_spam_window_start: None,
+            chat_spam_strikes: 0,
+            chat_muted_until: None,
         },
     );
 
@@ -775,14 +1381,12 @@ fn run_session(
         client_id,
         account_id,
         username,
-        token,
         character: None,
         room_index: None,
-        hero_hashes: [0u32; 12],
         entered: false,
-        entry_pair_sent: false,
         gameplay_ready_sent: false,
         gameplay_confirm_sent: false,
+        result_reply_sent: false,
         debug_protocol: state.debug_protocol,
     };
 
@@ -797,9 +1401,13 @@ fn run_session(
         run_lobby(&mut stream, &mut session)
     })();
 
+    let had_character = session.character.is_some();
     session.leave_current_room();
     state.clients.lock().unwrap().remove(&client_id);
     state.active_sessions.lock().unwrap().remove(&token_hash);
+    if had_character {
+        broadcast_chat_user_list(state);
+    }
     result
 }
 
@@ -812,6 +1420,31 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             packet.payload.len()
         ));
         log::log_hexdump_if(session.debug_protocol, &packet.payload);
+
+        // Drop stale room membership (e.g. after the host kicked this player).
+        if let Some(index) = session.room_index {
+            let still_member = {
+                let rooms = session.state.rooms.lock().unwrap();
+                rooms
+                    .get(index)
+                    .and_then(|r| r.slot_of(session.client_id))
+                    .is_some()
+            };
+            if !still_member {
+                session.room_index = None;
+            }
+        }
+        let pending_reset = session
+            .state
+            .clients
+            .lock()
+            .unwrap()
+            .get_mut(&session.client_id)
+            .map(|entry| std::mem::take(&mut entry.reset_game_state))
+            .unwrap_or(false);
+        if pending_reset {
+            session.reset_game_latches();
+        }
 
         match packet.opcode {
             OP_LOBBY_JOIN_REQ => {
@@ -840,12 +1473,8 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     &payload::player_info(&wire.guild_name, &wire),
                 )?;
                 std::thread::sleep(ROOM_UPDATE_DELAY);
+                broadcast_chat_user_list(&session.state);
                 let names = connected_character_names(&session.state);
-                send_shared(
-                    &session.write_stream,
-                    OP_CHAT_USER_LIST_RES,
-                    &payload::chat_user_list(1, &names),
-                )?;
                 let rows = session.state.rooms.lock().unwrap().room_rows();
                 send_shared(
                     &session.write_stream,
@@ -860,13 +1489,39 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             }
             OP_ROOM_CREATE_REQ => {
                 session.reset_game_latches();
+                let mode = packet.payload.get(0x38).copied().unwrap_or(0);
+                let requested_random = packet.payload.get(0x39).copied().unwrap_or(0) != 0;
+                if !valid_room_mode(mode) {
+                    log::log(&format!(
+                        "[game] !! room-create rejected invalid mode={mode} user={:?}",
+                        session.username
+                    ));
+                    send_shared(&session.write_stream, OP_ROOM_CREATE_RES, &[0, 9, 0, 0])?;
+                    continue;
+                }
+                if mode != 0 && requested_random {
+                    log::log(&format!(
+                        "[game] !! room-create rejected random-team in mode={mode} user={:?}",
+                        session.username
+                    ));
+                    send_shared(&session.write_stream, OP_ROOM_CREATE_RES, &[0, 2, 0, 0])?;
+                    continue;
+                }
                 let info = parse_room_create(&packet.payload, &session.state.common);
+                if !Room::valid_map_for_mode(mode, info.map_id) {
+                    log::log(&format!(
+                        "[game] !! room-create rejected invalid map={} mode={mode} user={:?}",
+                        info.map_id, session.username
+                    ));
+                    send_shared(&session.write_stream, OP_ROOM_CREATE_RES, &[0, 2, 0, 0])?;
+                    continue;
+                }
                 if let Some(character) = session.character.clone() {
                     session.leave_current_room();
                     let room = Room::new(info);
                     let Some(room_index) = session.state.rooms.lock().unwrap().insert(room) else {
                         log::log("[game] !! waiting-room store full; rejecting create");
-                        send_shared(&session.write_stream, OP_ROOM_CREATE_RES, &[0, 1, 0, 0])?;
+                        send_shared(&session.write_stream, OP_ROOM_CREATE_RES, &[0, 9, 0, 0])?;
                         continue;
                     };
                     {
@@ -894,8 +1549,9 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     session.send(OP_ROOM_CREATE_RES, &res)?;
                     session.send(OP_ROOM_ROSTER, &roster)?;
                     session.send(OP_SLOT_STATE, &state_payload)?;
+                    refresh_room_lists(&session.state);
                 } else {
-                    session.send(OP_ROOM_CREATE_RES, &[0, 1, 0, 0])?;
+                    session.send(OP_ROOM_CREATE_RES, &[0, 9, 0, 0])?;
                 }
             }
             OP_ROOM_JOIN_REQ => {
@@ -904,25 +1560,43 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     *packet.payload.first().unwrap_or(&0),
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
+                let supplied_password = payload::ansi_field(&packet.payload, 0x02, 12);
                 let Some(character) = session.character.clone() else {
-                    session.send(OP_ROOM_JOIN_RES, &[0, 16, 0, 0])?;
+                    session.send(OP_ROOM_JOIN_RES, &[0, 17, 0, 0])?;
                     continue;
                 };
                 session.leave_current_room();
-                let join_result = {
+                let join_result: Result<usize, u8> = {
                     let mut rooms = session.state.rooms.lock().unwrap();
                     match rooms.get_mut(room_index) {
-                        Some(room) if room.status == 1 => {
+                        None => Err(33), // MSG_LOBBY_GAMEROOM_NOT_EXIST
+                        Some(room) if room.status != 1 => Err(32), // MSG_LOBBY_ALREADY_STARTED
+                        Some(room) if room.is_banned(session.account_id) => Err(17),
+                        Some(room)
+                            if !room.info.password.is_empty()
+                                && supplied_password != room.info.password =>
+                        {
+                            Err(5) // MSG_LOGIN_WRONG_PASSWORD ("The password is wrong.")
+                        }
+                        Some(room)
+                            if !rank_allowed(
+                                room.info.rank_lock_from,
+                                room.info.rank_lock_to,
+                                character.rank as u16,
+                            ) =>
+                        {
+                            Err(13) // MSG_LOBBY_NOT_LEVEL_ROOM
+                        }
+                        Some(room) => {
                             let member = MemberInfo {
                                 client_id: session.client_id,
                                 character: character.clone(),
                             };
-                            room.add_member(member)
+                            room.add_member(member).ok_or(10) // MSG_LOBBY_ROOM_FULL
                         }
-                        _ => None,
                     }
                 };
-                if join_result.is_some() {
+                if join_result.is_ok() {
                     session.room_index = Some(room_index);
                     session.reset_game_latches();
                     let res = [1u8, 0, (room_index & 0xff) as u8, (room_index >> 8) as u8];
@@ -948,12 +1622,14 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         "[game] >> room-join user={:?} character={:?} room_index={room_index}",
                         session.username, character.name
                     ));
+                    refresh_room_lists(&session.state);
                 } else {
+                    let reason = join_result.err().unwrap_or(17);
                     log::log(&format!(
-                        "[game] >> room-join FAILED user={:?} room_index={room_index}",
+                        "[game] >> room-join FAILED user={:?} room_index={room_index} reason={reason}",
                         session.username
                     ));
-                    session.send(OP_ROOM_JOIN_RES, &[0, 16, 0, 0])?;
+                    session.send(OP_ROOM_JOIN_RES, &[0, reason, 0, 0])?;
                 }
             }
             OP_QUICK_JOIN_REQ => {
@@ -966,9 +1642,17 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let chosen = {
                     let rooms = session.state.rooms.lock().unwrap();
                     let waiting = rooms.waiting_rooms();
+                    let rank = character.rank as u16;
                     let candidates: Vec<(u16, payload::WaitingRoomRow)> = waiting
                         .into_iter()
-                        .filter(|(_, row)| row.mode == requested_mode && !row.has_password)
+                        .filter(|(index, row)| {
+                            row.mode == requested_mode
+                                && !row.has_password
+                                && rank_allowed(row.rank_min as u16, row.rank_max as u16, rank)
+                                && rooms
+                                    .get(*index)
+                                    .is_some_and(|room| !room.is_banned(session.account_id))
+                        })
                         .collect();
                     if candidates.is_empty() {
                         None
@@ -1007,6 +1691,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                             "[game] >> quick-join user={:?} -> room_index={room_index}",
                             session.username
                         ));
+                        refresh_room_lists(&session.state);
                     } else {
                         session.send(OP_QUICK_JOIN_RES, &[0, 17, 0, 0])?;
                     }
@@ -1026,6 +1711,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let result = {
                     let mut rooms = session.state.rooms.lock().unwrap();
                     match rooms.get_mut(room_index) {
+                        Some(room) if room.status != 1 => [0u8, 32],
                         Some(room) => match room.slot_of(session.client_id) {
                             None => [0u8, 12],
                             Some(old_slot) => {
@@ -1078,21 +1764,48 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     *packet.payload.get(2).unwrap_or(&0),
                     *packet.payload.get(3).unwrap_or(&0),
                 ]);
+                let mut kicked: Option<(usize, MemberInfo)> = None;
                 let result = {
                     let mut rooms = session.state.rooms.lock().unwrap();
                     if let Some(room) = rooms.get_mut(room_index) {
+                        let is_host = room.host_client == Some(session.client_id);
                         let max = room.max_players();
-                        if slot >= max {
+                        if !is_host {
+                            // Reason 12 maps to MSG_WAITROOM_NOT_HOST.
                             [0u8, 12]
-                        } else if action == 0 {
-                            room.closed[slot] = false;
-                            room.teams[slot] = default_slot_team(slot, &room.info);
+                        } else if room.status != 1 {
+                            [0u8, 32] // MSG_LOBBY_ALREADY_STARTED
+                        } else if slot >= payload::ROSTER_SLOTS || slot >= max {
+                            // Out-of-range / no-slot-selected request: ack OK
+                            // without changing anything. The client treats any
+                            // 3015 failure as fatal and drops the room page.
                             [1u8, 0]
-                        } else if room.slots[slot].is_none() {
+                        } else if action == 0 {
+                            if room.slots[slot].is_none() {
+                                room.closed[slot] = false;
+                                room.teams[slot] = default_slot_team(slot, &room.info);
+                            }
+                            [1u8, 0]
+                        } else if let Some(member) = room.slots[slot].as_ref() {
+                            if member.client_id == session.client_id {
+                                // Host closing their own occupied slot: no-op
+                                // success so the host stays in the room.
+                                [1u8, 0]
+                            } else {
+                                kicked = room.slots[slot].take().map(|m| (slot, m));
+                                if let Some((_, member)) = &kicked {
+                                    let host = room.host_client.unwrap_or(session.client_id);
+                                    room.banned_accounts.insert(member.character.account_id, host);
+                                }
+                                room.ready[slot] = 0;
+                                room.teams[slot] = default_slot_team(slot, &room.info);
+                                room.closed[slot] = true;
+                                room.refresh_host();
+                                [1u8, 0]
+                            }
+                        } else {
                             room.closed[slot] = true;
                             [1u8, 0]
-                        } else {
-                            [0u8, 12]
                         }
                     } else {
                         [0u8, 12]
@@ -1100,19 +1813,44 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 };
                 session.send(OP_CLOSE_SLOT_RES, &result)?;
                 if result[0] == 1 {
+                    if let Some((kick_slot, member)) = &kicked {
+                        let body = (*kick_slot as u16).to_le_bytes();
+                        // 1018 with the kicked slot: remaining room members see
+                        // MSG_WAITROOM_EXIT_PLAYER ("%s is banned by host."),
+                        // and the kicked player's own slot match sets
+                        // app+0x871c so the lobby shows MSG_LOBBY_BAN after
+                        // leaving the room.
+                        broadcast_to_room(
+                            &session.state,
+                            room_index,
+                            OP_ROOM_PLAYER_BAN,
+                            &body,
+                            None,
+                        );
+                        if let Some(stream) = client_stream(&session.state, member.client_id) {
+                            let _ = send_shared(&stream, OP_ROOM_PLAYER_BAN, &body);
+                        }
+                    }
                     broadcast_room(&session.state, room_index, None);
+                    refresh_room_lists(&session.state);
                 }
             }
             OP_READY_REQ => {
                 if let Some(room_index) = session.room_index {
-                    let mut rooms = session.state.rooms.lock().unwrap();
-                    if let Some(room) = rooms.get_mut(room_index) {
-                        if let Some(slot) = room.slot_of(session.client_id) {
-                            room.ready[slot] = u8::from(room.ready[slot] == 0);
+                    let mut old_rooms = session.state.rooms.lock().unwrap();
+                    let mut changed = false;
+                    if let Some(room) = old_rooms.get_mut(room_index) {
+                        if room.status == 1 {
+                            if let Some(slot) = room.slot_of(session.client_id) {
+                                room.ready[slot] = u8::from(room.ready[slot] == 0);
+                                changed = true;
+                            }
                         }
                     }
-                    drop(rooms);
-                    broadcast_room(&session.state, room_index, None);
+                    drop(old_rooms);
+                    if changed {
+                        broadcast_room(&session.state, room_index, None);
+                    }
                 }
             }
             OP_MODIFY_ROOM_REQ => {
@@ -1126,34 +1864,51 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let rank_lock_from = u16::from_le_bytes([payload_byte(0x2C), payload_byte(0x2D)]);
                 let rank_lock_to = u16::from_le_bytes([payload_byte(0x2E), payload_byte(0x2F)]);
                 let new_mode = packet.payload.get(0x38).copied();
-                let new_random = packet.payload.get(0x39).map(|&b| b != 0);
-                let (mode_changed, map_id) = {
+                // Preserve is_random_team: the client Modify dialog does not
+                // initialize its Random Team checkbox from the room header and
+                // can report a bogus checked bit at +0x39.
+                let result: Result<(bool, u16), u8> = {
                     let mut rooms = session.state.rooms.lock().unwrap();
-                    if let Some(room) = rooms.get_mut(room_index) {
-                        let old_mode = room.info.mode;
-                        if !new_name.is_empty() {
-                            room.info.name = new_name;
+                    match rooms.get_mut(room_index) {
+                        None => Err(12),
+                        Some(room) if room.host_client != Some(session.client_id) => Err(12),
+                        Some(room) if room.status != 1 => Err(32),
+                        Some(room) => {
+                            if new_mode.is_some_and(|mode| !valid_room_mode(mode)) {
+                                Err(2)
+                            } else {
+                                let old_mode = room.info.mode;
+                                if !new_name.is_empty() {
+                                    room.info.name = new_name;
+                                }
+                                room.info.password = new_password;
+                                room.info.rank_lock_from = rank_lock_from;
+                                room.info.rank_lock_to = rank_lock_to;
+                                if let Some(mode) = new_mode {
+                                    room.info.mode = mode;
+                                }
+                                let changed = room.info.mode != old_mode;
+                                // Keep the PVP random-team preference across
+                                // PVP<->PVM switches (hidden/unused in PVM).
+                                if changed {
+                                    let map_id = default_map_for_mode(
+                                        room.info.mode,
+                                        session.state.common.map_id,
+                                    );
+                                    room.info.map_id = map_id;
+                                    apply_map_rules(&mut room.info, map_id);
+                                }
+                                room.sync_teams();
+                                Ok((changed, room.info.map_id))
+                            }
                         }
-                        room.info.password = new_password;
-                        room.info.rank_lock_from = rank_lock_from;
-                        room.info.rank_lock_to = rank_lock_to;
-                        if let Some(mode) = new_mode {
-                            room.info.mode = mode;
-                        }
-                        if let Some(random) = new_random {
-                            room.info.is_random_team = random;
-                        }
-                        let changed = room.info.mode != old_mode;
-                        if changed {
-                            let map_id =
-                                default_map_for_mode(room.info.mode, session.state.common.map_id);
-                            room.info.map_id = map_id;
-                            apply_map_rules(&mut room.info, map_id);
-                        }
-                        room.sync_teams();
-                        (changed, room.info.map_id)
-                    } else {
-                        (false, 0)
+                    }
+                };
+                let (mode_changed, map_id) = match result {
+                    Ok(value) => value,
+                    Err(reason) => {
+                        session.send(OP_MODIFY_ROOM_RES, &[0, reason])?;
+                        continue;
                     }
                 };
                 session.send(OP_MODIFY_ROOM_RES, &[1, 0])?;
@@ -1161,23 +1916,39 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     session.send(OP_MAP_SELECT_RES, &payload::map_ack(map_id))?;
                 }
                 broadcast_room(&session.state, room_index, None);
+                refresh_room_lists(&session.state);
             }
             OP_MAP_SELECT_REQ => {
                 let Some(room_index) = session.room_index else {
-                    session.send(OP_MAP_SELECT_RES, &[0, 0, 0, 0])?;
+                    session.send(OP_MAP_SELECT_RES, &[0, 12, 0, 0])?;
                     continue;
                 };
                 let requested_map_id = u16::from_le_bytes([
                     *packet.payload.first().unwrap_or(&0),
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
-                {
+                let check = {
                     let mut rooms = session.state.rooms.lock().unwrap();
-                    if let Some(room) = rooms.get_mut(room_index) {
-                        room.info.map_id = requested_map_id;
-                        apply_map_rules(&mut room.info, requested_map_id);
-                        room.sync_teams();
+                    match rooms.get_mut(room_index) {
+                        None => Err(12u8),
+                        Some(room) if room.host_client != Some(session.client_id) => Err(12),
+                        Some(room) if room.status != 1 => Err(32),
+                        Some(room)
+                            if !Room::valid_map_for_mode(room.info.mode, requested_map_id) =>
+                        {
+                            Err(2)
+                        }
+                        Some(room) => {
+                            room.info.map_id = requested_map_id;
+                            apply_map_rules(&mut room.info, requested_map_id);
+                            room.sync_teams();
+                            Ok(())
+                        }
                     }
+                };
+                if let Err(reason) = check {
+                    session.send(OP_MAP_SELECT_RES, &[0, reason, 0, 0])?;
+                    continue;
                 }
                 session.send(OP_MAP_SELECT_RES, &payload::map_ack(requested_map_id))?;
                 broadcast_room(&session.state, room_index, None);
@@ -1185,13 +1956,51 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             OP_GAME_START_REQ => {
                 session.reset_game_latches();
                 let Some(room_index) = session.room_index else {
-                    session.send(OP_GAME_START_RES, &[0, 16, 0, 0])?;
+                    session.send(OP_GAME_START_RES, &[0, 12, 0, 0])?;
                     continue;
                 };
-                let (map_id, random_team_changed) = {
+                let (map_id, random_team_changed, phase_id) = {
                     let mut rooms = session.state.rooms.lock().unwrap();
+                    let check = match rooms.get_mut(room_index) {
+                        None => Err(12u8),
+                        Some(room) if room.host_client != Some(session.client_id) => Err(12),
+                        Some(room) if room.status != 1 => Err(32),
+                        Some(_) => Ok(()),
+                    };
+                    if let Err(reason) = check {
+                        drop(rooms);
+                        session.send(OP_GAME_START_RES, &[0, reason, 0, 0])?;
+                        continue;
+                    }
                     if let Some(room) = rooms.get_mut(room_index) {
+                        let occupied = room.occupied_slots();
+                        if occupied.is_empty() || occupied.len() > room.max_players() {
+                            drop(rooms);
+                            session.send(OP_GAME_START_RES, &[0, 40, 0, 0])?;
+                            continue;
+                        }
+                        if room.info.mode == 0 {
+                            let team0 = occupied
+                                .iter()
+                                .filter(|&&slot| (room.teams[slot] & 1) == 0)
+                                .count();
+                            let team1 = occupied.len() - team0;
+                            if occupied.len() > 1 && team0 != team1 {
+                                drop(rooms);
+                                session.send(OP_GAME_START_RES, &[0, 2, 0, 0])?;
+                                continue;
+                            }
+                        }
                         room.status = 2;
+                        room.hero_hashes = [0u32; 12];
+                        room.hero_picks = [0u32; payload::ROSTER_SLOTS];
+                        room.hero_phase_active = true;
+                        room.hero_phase_id = room.hero_phase_id.wrapping_add(1);
+                        room.loading_progress = [0.0f32; payload::ROSTER_SLOTS];
+                        room.loading_done = [false; payload::ROSTER_SLOTS];
+                        room.loading_active = false;
+                        room.entry_sent = false;
+                        let phase_id = room.hero_phase_id;
                         let map_id = if room.info.map_id == 0 {
                             resolve_random_map(room.info.mode)
                         } else {
@@ -1219,18 +2028,29 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                                 changed = true;
                             }
                         }
-                        (map_id, changed)
+                        (map_id, changed, Some(phase_id))
                     } else {
-                        (session.state.common.map_id, false)
+                        (session.state.common.map_id, false, None)
                     }
                 };
+                mark_room_game_reset(&session.state, room_index);
                 if random_team_changed {
                     broadcast_room(&session.state, room_index, None);
                 }
                 log::log(&format!(
-                    "[game] >> game start room={room_index} map_id={map_id}"
+                    "[game] >> game start room={room_index} map_id={map_id} (broadcast 3010)"
                 ));
-                session.send(OP_GAME_START_RES, &payload::map_ack(map_id))?;
+                broadcast_to_room(
+                    &session.state,
+                    room_index,
+                    OP_GAME_START_RES,
+                    &payload::map_ack(map_id),
+                    None,
+                );
+                refresh_room_lists(&session.state);
+                if let Some(phase_id) = phase_id {
+                    spawn_hero_timeout(Arc::clone(&session.state), room_index, phase_id);
+                }
             }
             OP_LOBBY_EXIT_REQ => {
                 session.leave_current_room();
@@ -1254,46 +2074,60 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             }
             OP_TIME_LIMIT_REQ => {
                 let Some(room_index) = session.room_index else {
-                    session.send(OP_TIME_LIMIT_RES, &[0, 0, 0, 0])?;
+                    session.send(OP_TIME_LIMIT_RES, &[0, 12, 0, 0])?;
                     continue;
                 };
                 let requested = u16::from_le_bytes([
                     *packet.payload.first().unwrap_or(&0),
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
-                let updated = {
+                let result = {
                     let mut rooms = session.state.rooms.lock().unwrap();
-                    if let Some(room) = rooms.get_mut(room_index) {
-                        room.info.time_limit_index = requested;
-                        true
-                    } else {
-                        false
+                    match rooms.get_mut(room_index) {
+                        None => Err(12u8),
+                        Some(room) if room.host_client != Some(session.client_id) => Err(12),
+                        Some(room) if room.status != 1 => Err(32),
+                        Some(room) => {
+                            room.info.time_limit_index = requested;
+                            Ok(())
+                        }
                     }
                 };
-                if updated {
-                    log::log(&format!(
-                        "[game] >> time-limit select room={room_index} index={requested}"
-                    ));
-                    session.send(OP_TIME_LIMIT_RES, &payload::time_limit_ack(requested))?;
-                    broadcast_room(&session.state, room_index, None);
-                } else {
-                    session.send(OP_TIME_LIMIT_RES, &[0, 0, 0, 0])?;
+                match result {
+                    Ok(()) => {
+                        log::log(&format!(
+                            "[game] >> time-limit select room={room_index} index={requested}"
+                        ));
+                        session.send(OP_TIME_LIMIT_RES, &payload::time_limit_ack(requested))?;
+                        broadcast_room(&session.state, room_index, None);
+                    }
+                    Err(reason) => {
+                        session.send(OP_TIME_LIMIT_RES, &[0, reason, 0, 0])?;
+                    }
                 }
             }
             OP_HERO_SELECT_REQ => {
+                // Every room member enters hero select after the host's 2010
+                // (3010 is broadcast); reset per-game latches here too so
+                // non-host sessions are clean for repeated matches.
+                session.reset_game_latches();
                 let Some(room_index) = session.room_index else {
-                    session.send(OP_HERO_SELECT_RES, &[0, 1])?;
+                    session.send(OP_HERO_SELECT_RES, &[0, 2])?;
                     continue;
                 };
+                if packet.payload.len() < 6 {
+                    session.send(OP_HERO_SELECT_RES, &[0, 2])?;
+                    continue;
+                }
                 let team = u16::from_le_bytes([
-                    *packet.payload.first().unwrap_or(&0),
-                    *packet.payload.get(1).unwrap_or(&0),
+                    packet.payload[0],
+                    packet.payload[1],
                 ]);
                 let hero = u32::from_le_bytes([
-                    *packet.payload.get(2).unwrap_or(&0),
-                    *packet.payload.get(3).unwrap_or(&0),
-                    *packet.payload.get(4).unwrap_or(&0),
-                    *packet.payload.get(5).unwrap_or(&0),
+                    packet.payload[2],
+                    packet.payload[3],
+                    packet.payload[4],
+                    packet.payload[5],
                 ]);
                 let Some(local_slot) = ({
                     let rooms = session.state.rooms.lock().unwrap();
@@ -1301,138 +2135,171 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         .get(room_index)
                         .and_then(|r| r.slot_of(session.client_id))
                 }) else {
-                    session.send(OP_HERO_SELECT_RES, &[0, 1])?;
+                    session.send(OP_HERO_SELECT_RES, &[0, 2])?;
                     continue;
                 };
-                let local_team = {
-                    let rooms = session.state.rooms.lock().unwrap();
-                    rooms
-                        .get(room_index)
-                        .map(|r| r.teams[local_slot] & 1)
-                        .unwrap_or(0)
-                };
-                let local_pick = if hero >= 2 { Some(hero) } else { None };
-                let mut used: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
-                let mut resolved = [0u32; 12];
-                if let Some(pick) = local_pick {
-                    resolved[local_slot] = pick;
-                    used[local_team as usize].push(pick);
-                }
-                let rnd = random::bytes(2);
-                let (occupied, existing_hashes) = {
-                    let rooms = session.state.rooms.lock().unwrap();
-                    rooms
-                        .get(room_index)
-                        .map(|r| (r.occupied_slots(), r.hero_hashes))
-                        .unwrap_or((vec![], [0; 12]))
-                };
-                let pick_unused = |pool: &[u32], used: &mut Vec<u32>, seed: usize| -> u32 {
-                    for step in 0..pool.len() {
-                        let hash = pool[(seed + step) % pool.len()];
-                        if !used.contains(&hash) {
-                            used.push(hash);
-                            return hash;
-                        }
-                    }
-                    let hash = pool[seed % pool.len()];
-                    used.push(hash);
-                    hash
-                };
-                for &index in &occupied {
-                    if index == local_slot {
-                        continue;
-                    }
-                    if existing_hashes[index] >= 2 {
-                        resolved[index] = existing_hashes[index];
-                        let team = {
-                            let rooms = session.state.rooms.lock().unwrap();
-                            rooms
-                                .get(room_index)
-                                .map(|r| r.teams[index] & 1)
-                                .unwrap_or(0)
-                        };
-                        if !used[team as usize].contains(&existing_hashes[index]) {
-                            used[team as usize].push(existing_hashes[index]);
-                        }
-                    }
-                }
-                for &index in &occupied {
-                    if index == local_slot || resolved[index] >= 2 {
-                        continue;
-                    }
-                    let team = {
-                        let rooms = session.state.rooms.lock().unwrap();
-                        rooms
-                            .get(room_index)
-                            .map(|r| r.teams[index] & 1)
-                            .unwrap_or(0)
-                    };
-                    let pool = payload::hero_pool_for_team(team);
-                    let seed = rnd[team as usize] as usize + index * 7;
-                    resolved[index] = pick_unused(pool, &mut used[team as usize], seed);
-                }
-                if local_pick.is_none() {
-                    let pool = payload::hero_pool_for_team(local_team);
-                    let seed = rnd[local_team as usize] as usize + local_slot * 7;
-                    resolved[local_slot] = pick_unused(pool, &mut used[local_team as usize], seed);
-                }
-                {
+                let outcome: Result<([u32; 12], bool), u8> = {
                     let mut rooms = session.state.rooms.lock().unwrap();
-                    if let Some(room) = rooms.get_mut(room_index) {
-                        room.hero_hashes = resolved;
+                    match rooms.get_mut(room_index) {
+                        Some(room)
+                            if room.status == 2
+                                && room.hero_phase_active
+                                && room.slots[local_slot].is_some() =>
+                        {
+                            let room_team = room.teams[local_slot] & 1;
+                            let validation = if team != room_team as u16 {
+                                Err(2)
+                            } else if hero == 1 {
+                                Ok(())
+                            } else if hero >= 2 {
+                                let pool = payload::hero_pool_for_team(room_team);
+                                if !pool.contains(&hero) {
+                                    Err(2)
+                                } else if room.occupied_slots().iter().any(|&slot| {
+                                    slot != local_slot && room.hero_picks[slot] == hero
+                                }) {
+                                    Err(15) // MSG_HEROSEL_SLELECTED_HERO
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                Err(2)
+                            };
+                            match validation {
+                                Ok(()) => {
+                                    room.hero_picks[local_slot] = hero;
+                                    let display = hero_display_hashes(room);
+                                    let occupied = room.occupied_slots();
+                                    let all_picked = !occupied.is_empty()
+                                        && occupied
+                                            .iter()
+                                            .all(|&slot| room.hero_picks[slot] != 0);
+                                    Ok((display, all_picked))
+                                }
+                                Err(reason) => Err(reason),
+                            }
+                        }
+                        _ => Err(2),
                     }
-                }
-                session.hero_hashes = resolved;
-                let mut hero_select_hashes = resolved;
-                if local_pick.is_none() {
-                    hero_select_hashes[local_slot] = 1;
-                }
-                let hero_states = [0u8; 12];
+                };
+                let (display, all_picked) = match outcome {
+                    Ok(value) => value,
+                    Err(reason) => {
+                        log::log(&format!(
+                            "[game] !! hero-select rejected user={:?} slot={local_slot} team={team} pick=0x{hero:X} reason={reason}",
+                            session.username
+                        ));
+                        session.send(OP_HERO_SELECT_RES, &[0, reason])?;
+                        continue;
+                    }
+                };
                 session.send(OP_HERO_SELECT_RES, &payload::hero_select_ack())?;
-                let hero_state = payload::hero_state(&hero_select_hashes, &hero_states);
-                broadcast_to_room(&session.state, room_index, OP_HERO_STATE, &hero_state, None);
-                // Redirect packet echoes the session token so a reconnect can
-                // re-present it.
-                session.send(
-                    OP_GAME_REDIRECT,
-                    &payload::game_redirect_with_token(&session.state.common.ip, &session.token),
-                )?;
-                session.send(
-                    OP_LOAD_GAME,
-                    &payload::hero_state(&session.hero_hashes, &hero_states),
-                )?;
                 log::log(&format!(
-                    "[game] >> hero-select user={:?} slot={local_slot} team={team} pick=0x{hero:X}",
+                    "[game] >> hero-select user={:?} slot={local_slot} team={team} pick=0x{hero:X} all_picked={all_picked}",
                     session.username
                 ));
-            }
-            OP_GENERAL_CHAT => {
-                broadcast_all(&session.state, OP_GENERAL_CHAT, &packet.payload);
-            }
-            OP_TEAM_CHAT => {
-                if let Some(room_index) = session.room_index {
+                if all_picked {
+                    finalize_hero_selection(&session.state, room_index, None, false);
+                } else {
+                    let states = [0u8; 12];
+                    let state_payload = payload::hero_state(&display, &states);
                     broadcast_to_room(
                         &session.state,
                         room_index,
+                        OP_HERO_STATE,
+                        &state_payload,
+                        None,
+                    );
+                }
+            }
+            OP_GENERAL_CHAT => {
+                let Some(message) = parse_general_chat(&packet.payload) else {
+                    log::log(&format!(
+                        "[game] !! malformed general chat dropped user={:?} len={}",
+                        session.username,
+                        packet.payload.len()
+                    ));
+                    continue;
+                };
+                let (allowed, notice) = chat_gate(&session.state, session.client_id);
+                if let Some(opcode) = notice {
+                    session.send(opcode, &[0u8; 4])?;
+                }
+                if !allowed {
+                    continue;
+                }
+                let character = session.selected_character().to_wire();
+                let body = build_general_chat(&character.name, &message);
+                broadcast_all(&session.state, OP_GENERAL_CHAT, &body);
+            }
+            OP_TEAM_CHAT => {
+                let Some(message) = parse_team_chat(&packet.payload) else {
+                    log::log(&format!(
+                        "[game] !! malformed team chat dropped user={:?} len={}",
+                        session.username,
+                        packet.payload.len()
+                    ));
+                    continue;
+                };
+                let (allowed, notice) = chat_gate(&session.state, session.client_id);
+                if let Some(opcode) = notice {
+                    session.send(opcode, &[0u8; 4])?;
+                }
+                if !allowed {
+                    continue;
+                }
+                let character = session.selected_character().to_wire();
+                let channel = if let Some(room_index) = session.room_index {
+                    let rooms = session.state.rooms.lock().unwrap();
+                    rooms
+                        .get(room_index)
+                        .and_then(|room| {
+                            room.slot_of(session.client_id)
+                                .map(|slot| (room.teams[slot] & 1) as u16)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let body = build_team_chat(channel, &character.name, &message);
+                if let Some(room_index) = session.room_index {
+                    broadcast_to_room_team(
+                        &session.state,
+                        room_index,
+                        channel as u8,
                         OP_TEAM_CHAT,
-                        &packet.payload,
+                        &body,
                         None,
                     );
                 } else {
-                    session.send(OP_TEAM_CHAT, &packet.payload)?;
+                    session.send(OP_TEAM_CHAT, &body)?;
                 }
             }
             OP_HERO_CANCEL_REQ => {
-                session.hero_hashes = [0u32; 12];
                 if let Some(room_index) = session.room_index {
-                    {
+                    let display = {
                         let mut rooms = session.state.rooms.lock().unwrap();
-                        if let Some(room) = rooms.get_mut(room_index) {
-                            room.hero_hashes = [0u32; 12];
-                        }
+                        rooms.get_mut(room_index).and_then(|room| {
+                            if room.status != 2 || !room.hero_phase_active {
+                                return None;
+                            }
+                            if let Some(slot) = room.slot_of(session.client_id) {
+                                room.hero_picks[slot] = 0;
+                            }
+                            Some(hero_display_hashes(room))
+                        })
+                    };
+                    if let Some(display) = display {
+                        let states = [0u8; 12];
+                        let cleared = payload::hero_state(&display, &states);
+                        broadcast_to_room(
+                            &session.state,
+                            room_index,
+                            OP_HERO_STATE,
+                            &cleared,
+                            None,
+                        );
                     }
-                    let cleared = payload::hero_state(&[0u32; 12], &[0u8; 12]);
-                    broadcast_to_room(&session.state, room_index, OP_HERO_STATE, &cleared, None);
                 }
                 session.send(OP_HERO_CANCEL_RES, &payload::hero_select_ack())?;
             }
@@ -1445,16 +2312,20 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     *packet.payload.get(2).unwrap_or(&0),
                     *packet.payload.get(3).unwrap_or(&0),
                 ]);
-                let (body, visible) = if filter == 1 {
-                    let waiting = session.state.rooms.lock().unwrap().waiting_rooms();
-                    let start = page as usize * WAITING_ROOM_ROWS_PER_PAGE as usize;
-                    let visible = waiting.len().saturating_sub(start).min(10);
-                    (payload::waiting_room_filtered_page(page, &waiting), visible)
-                } else {
-                    let rows = session.state.rooms.lock().unwrap().page(page);
-                    let visible = rows.iter().filter(|row| row.is_some()).count();
-                    (payload::waiting_room_page(page, &rows), visible)
+                let (body, visible) = {
+                    let rooms = session.state.rooms.lock().unwrap();
+                    build_room_list(&rooms, filter, page)
                 };
+                if let Some(entry) = session
+                    .state
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .get_mut(&session.client_id)
+                {
+                    entry.room_list_view = Some(RoomListView { filter, page });
+                    entry.room_list_last = body.clone();
+                }
                 log::log(&format!(
                     "[game] >> room-list filter={filter} page={page} ({visible} room(s))"
                 ));
@@ -1501,48 +2372,81 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     "[game] >> result submission stored for character {:?}",
                     character.name
                 ));
+                if !session.result_reply_sent {
+                    session.result_reply_sent = true;
+                    let wire = character.to_wire();
+                    let result_payload =
+                        payload::result_data(&wire.guild_name, &wire, 0, 1);
+                    let stream = Arc::clone(&session.write_stream);
+                    // The client still runs its gameplay pump during the
+                    // ~0.8 s fade to the result screen, which would drop an
+                    // immediate 1014/1070. Delay until the result screen's
+                    // own pump is active.
+                    std::thread::spawn(move || {
+                        log::set_thread_service("game");
+                        std::thread::sleep(Duration::from_millis(2000));
+                        let _ = send_shared(&stream, OP_RESULT_DATA, &result_payload);
+                        let _ = send_shared(&stream, OP_RESULT_GO, &[0x19]);
+                    });
+                }
             }
             OP_STAGE_SYNC => {
                 handle_stage_sync(session, &packet.payload)?;
             }
             OP_GAME_ENTER_ACK => {
-                let word = u16::from_le_bytes([
-                    *packet.payload.first().unwrap_or(&0),
-                    *packet.payload.get(1).unwrap_or(&0),
-                ]);
-                session.entered = true;
-                if !session.entry_pair_sent {
-                    session.entry_pair_sent = true;
-                    let local_slot = session.local_slot() as u16;
-                    let (occupied, room_state, hero_hashes) = {
-                        let rooms = session.state.rooms.lock().unwrap();
-                        match session.room_index.and_then(|i| rooms.get(i)) {
-                            Some(room) => {
-                                let (_, state) = room.build_payloads();
-                                (room.occupied_slots(), state, room.hero_hashes)
-                            }
-                            None => (vec![], Vec::new(), [0u32; 12]),
-                        }
-                    };
+                if packet.payload.len() != 2 {
                     log::log(&format!(
-                        "[game] >> 1011 enter ack word={word} -> presence + 1023 slot={local_slot} + 1012"
+                        "[game] !! malformed 1011 len={} user={:?}",
+                        packet.payload.len(),
+                        session.username
                     ));
-                    let mut hashes = [0u32; 12];
-                    for &slot in &occupied {
-                        hashes[slot] = if hero_hashes[slot] >= 2 {
-                            hero_hashes[slot]
-                        } else {
-                            0x5FC2_B39A
-                        };
-                    }
-                    let states = [0u8; 12];
-                    session.send(OP_HERO_STATE, &payload::hero_state(&hashes, &states))?;
-                    if !room_state.is_empty() {
-                        session.send(OP_SLOT_STATE, &room_state)?;
-                    }
-                    session.send(OP_LOCAL_SLOT_LATCH, &local_slot.to_le_bytes())?;
-                    session.send(OP_LOADING_COMPLETE, &0u16.to_le_bytes())?;
+                    continue;
                 }
+                let word = u16::from_le_bytes([packet.payload[0], packet.payload[1]]);
+                let Some(room_index) = session.room_index else {
+                    continue;
+                };
+                let Some(local_slot) = ({
+                    let rooms = session.state.rooms.lock().unwrap();
+                    rooms
+                        .get(room_index)
+                        .and_then(|r| r.slot_of(session.client_id))
+                }) else {
+                    continue;
+                };
+                let accepted = {
+                    let mut rooms = session.state.rooms.lock().unwrap();
+                    match rooms.get_mut(room_index) {
+                        Some(room)
+                            if room.status == 2
+                                && room.loading_active
+                                && !room.hero_phase_active
+                                && !room.entry_sent
+                                && room.slots[local_slot].is_some() =>
+                        {
+                            let first = !room.loading_done[local_slot];
+                            room.loading_done[local_slot] = true;
+                            room.loading_progress[local_slot] = 100.0;
+                            first
+                        }
+                        _ => false,
+                    }
+                };
+                if !accepted {
+                    log::log(&format!(
+                        "[game] !! ignored 1011 outside loading phase user={:?} slot={local_slot}",
+                        session.username
+                    ));
+                    continue;
+                }
+                session.entered = true;
+                let progress = payload::load_progress(local_slot as u32, 100.0);
+                broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &progress, None);
+                log::log(&format!(
+                    "[game] >> 1011 loading complete word={word} user={:?} slot={local_slot}",
+                    session.username
+                ));
+                maybe_release_game_entry(&session.state, room_index);
             }
             other => {
                 log::log(&format!("[game]     (unhandled opcode {other})"));
@@ -1570,7 +2474,7 @@ fn parse_room_create(payload: &[u8], common: &CommonArgs) -> payload::RoomInfo {
         *payload.get(0x2F).unwrap_or(&0),
     ]);
     let mode = *payload.get(0x38).unwrap_or(&0);
-    let is_random_team = *payload.get(0x39).unwrap_or(&0) != 0;
+    let is_random_team = mode == 0 && *payload.get(0x39).unwrap_or(&0) != 0;
     let map_id = default_map_for_mode(mode, common.map_id);
     let mut info = payload::RoomInfo::new(room_name);
     info.password = room_password;
@@ -1607,113 +2511,219 @@ fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()
             *payload.get(off + 3).unwrap_or(&0),
         ])
     };
-    let sub = g(0x00);
-    let looks_like_loading = sub <= 2 && payload.get(2) == Some(&0) && payload.get(3) == Some(&0);
-    if session.entered && !looks_like_loading {
-        let count = *payload.first().unwrap_or(&0) as usize;
-        let sender_slot = *payload.get(1).unwrap_or(&0);
-        let mut off = 0x08usize;
-        let mut echo_cmds: Vec<Vec<u8>> = Vec::new();
-        let mut confirm = false;
-        for _ in 0..count {
-            let Some(&typ) = payload.get(off) else { break };
-            let clen = *payload.get(off + 1).unwrap_or(&1) as usize;
-            let end = (off + clen).min(payload.len());
-            if typ == 0x14 && payload.get(off + 2) == Some(&0x0a) {
-                let word4 = u16::from_le_bytes([
-                    *payload.get(off + 4).unwrap_or(&0),
-                    *payload.get(off + 5).unwrap_or(&0),
-                ]);
-                let word6 = u16::from_le_bytes([
-                    *payload.get(off + 6).unwrap_or(&0),
-                    *payload.get(off + 7).unwrap_or(&0),
-                ]);
-                if word4 == 1 && word6 == 0xffff {
-                    confirm = true;
-                }
-            } else if end > off + 2 {
-                echo_cmds.push(payload[off..end].to_vec());
-            }
-            off += clen.max(1);
-        }
-        let batch_time = f32::from_le_bytes([
-            *payload.get(4).unwrap_or(&0),
-            *payload.get(5).unwrap_or(&0),
-            *payload.get(6).unwrap_or(&0),
-            *payload.get(7).unwrap_or(&0),
-        ]);
-        let local_slot = session.local_slot() as u8;
-        let occupied = session.current_room_occupied();
-        if !session.gameplay_ready_sent {
-            session.gameplay_ready_sent = true;
-            let mut cmds: Vec<Vec<u8>> = Vec::new();
-            for slot in &occupied {
-                cmds.push(payload::gameplay_slot_ready(*slot as u16));
-            }
-            if cmds.is_empty() {
-                cmds = (0..12u16).map(payload::gameplay_slot_ready).collect();
-            }
-            let batch = payload::gameplay_command_batch(local_slot, &cmds);
-            if let Some(room_index) = session.room_index {
-                broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &batch, None);
-            } else {
-                session.send(OP_STAGE_SYNC, &batch)?;
-            }
-        }
-        if confirm && !session.gameplay_confirm_sent {
-            session.gameplay_confirm_sent = true;
-            let batch = payload::gameplay_command_batch(local_slot, &[payload::gameplay_confirm()]);
-            if let Some(room_index) = session.room_index {
-                broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &batch, None);
-            } else {
-                session.send(OP_STAGE_SYNC, &batch)?;
-            }
-        }
-        if !echo_cmds.is_empty() {
-            let batch =
-                payload::gameplay_command_batch_with_time(local_slot, batch_time, &echo_cmds);
-            if let Some(room_index) = session.room_index {
-                broadcast_to_room(
-                    &session.state,
-                    room_index,
-                    OP_STAGE_SYNC,
-                    &batch,
-                    Some(session.client_id),
-                );
-            }
-            session.send(OP_STAGE_SYNC, &batch)?;
-        }
-        let _ = sender_slot;
+    if payload.len() < 4 {
+        log::log(&format!(
+            "[game] !! malformed 1015 len={} user={:?}",
+            payload.len(),
+            session.username
+        ));
         return Ok(());
     }
-    let slot = g(0x04);
-    match sub {
-        0 => {
-            let occupied = session.current_room_occupied();
-            for done in occupied {
-                session.send(OP_STAGE_SYNC, &payload::load_slot_done(done as u32, 1, 1))?;
+    let sub = g(0x00);
+
+    // Determine the current match phase from authoritative room state.
+    let room_phase = session.room_index.and_then(|room_index| {
+        let rooms = session.state.rooms.lock().unwrap();
+        rooms.get(room_index).map(|room| {
+            (
+                room.status,
+                room.hero_phase_active,
+                room.loading_active,
+                room.entry_sent,
+            )
+        })
+    });
+    let loading_phase = match room_phase {
+        Some((2, false, true, false)) => true,
+        None => sub <= 2 && payload.get(2) == Some(&0) && payload.get(3) == Some(&0),
+        _ => false,
+    };
+    let gameplay_phase = matches!(room_phase, Some((2, false, false, true)));
+
+    if loading_phase {
+        match sub {
+            0 => {
+                if payload.len() < 20 {
+                    log::log(&format!(
+                        "[game] !! malformed loading sub0 len={} user={:?}",
+                        payload.len(),
+                        session.username
+                    ));
+                    return Ok(());
+                }
+                let occupied = session.current_room_occupied();
+                for done in occupied {
+                    session.send(OP_STAGE_SYNC, &payload::load_slot_done(done as u32, 1, 1))?;
+                }
             }
-        }
-        1 => {
-            session.send(OP_STAGE_SYNC, payload)?;
-        }
-        2 => {
-            let value = f32::from_le_bytes([
-                *payload.get(0x08).unwrap_or(&0),
-                *payload.get(0x09).unwrap_or(&0),
-                *payload.get(0x0A).unwrap_or(&0),
-                *payload.get(0x0B).unwrap_or(&0),
-            ]);
-            let occupied = session.current_room_occupied();
-            for echo in occupied {
-                session.send(OP_STAGE_SYNC, &payload::load_progress(echo as u32, value))?;
+            1 => {
+                if payload.len() < 12 {
+                    return Ok(());
+                }
+                session.send(OP_STAGE_SYNC, payload)?;
             }
-            if !session.entered && value >= 100.0 {
-                session.entered = true;
+            2 => {
+                if payload.len() < 12 {
+                    log::log(&format!(
+                        "[game] !! malformed loading sub2 len={} user={:?}",
+                        payload.len(),
+                        session.username
+                    ));
+                    return Ok(());
+                }
+                let raw_value = f32::from_le_bytes([
+                    payload[8], payload[9], payload[10], payload[11],
+                ]);
+                let value = if raw_value.is_finite() {
+                    raw_value.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let local_slot = session.local_slot();
+                if let Some(room_index) = session.room_index {
+                    let updated = {
+                        let mut rooms = session.state.rooms.lock().unwrap();
+                        if let Some(room) = rooms.get_mut(room_index) {
+                            if room.status == 2
+                                && room.loading_active
+                                && !room.hero_phase_active
+                                && !room.entry_sent
+                                && room.slots[local_slot].is_some()
+                            {
+                                room.loading_progress[local_slot] = value;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        let progress = payload::load_progress(local_slot as u32, value);
+                        broadcast_to_room(
+                            &session.state,
+                            room_index,
+                            OP_STAGE_SYNC,
+                            &progress,
+                            None,
+                        );
+                    }
+                } else {
+                    session.send(
+                        OP_STAGE_SYNC,
+                        &payload::load_progress(local_slot as u32, value),
+                    )?;
+                }
             }
+            other => log::log(&format!(
+                "[game] 1015 unknown loading sub={other} user={:?}",
+                session.username
+            )),
         }
-        other => log::log(&format!("[game] 1015 unknown sub={other} slot={slot}")),
+        return Ok(());
     }
+
+    if !gameplay_phase || !session.entered {
+        log::log(&format!(
+            "[game] !! ignored 1015 outside valid phase user={:?} sub={sub} len={}",
+            session.username,
+            payload.len()
+        ));
+        return Ok(());
+    }
+    if payload.len() < 8 {
+        log::log(&format!(
+            "[game] !! malformed gameplay 1015 len={} user={:?}",
+            payload.len(),
+            session.username
+        ));
+        return Ok(());
+    }
+    let count = payload[0] as usize;
+    let sender_slot = payload[1];
+    let mut off = 0x08usize;
+    let mut echo_cmds: Vec<Vec<u8>> = Vec::new();
+    let mut confirm = false;
+    for _ in 0..count {
+        let Some(&typ) = payload.get(off) else {
+            log::log(&format!(
+                "[game] !! truncated gameplay 1015 user={:?}",
+                session.username
+            ));
+            return Ok(());
+        };
+        let Some(&clen_u8) = payload.get(off + 1) else {
+            return Ok(());
+        };
+        let clen = clen_u8 as usize;
+        if clen < 2 || off + clen > payload.len() {
+            log::log(&format!(
+                "[game] !! invalid gameplay command len={clen} user={:?}",
+                session.username
+            ));
+            return Ok(());
+        }
+        let end = off + clen;
+        if typ == 0x14 && payload.get(off + 2) == Some(&0x0a) && clen >= 8 {
+            let word4 = u16::from_le_bytes([
+                payload.get(off + 4).copied().unwrap_or(0),
+                payload.get(off + 5).copied().unwrap_or(0),
+            ]);
+            let word6 = u16::from_le_bytes([
+                payload.get(off + 6).copied().unwrap_or(0),
+                payload.get(off + 7).copied().unwrap_or(0),
+            ]);
+            if word4 == 1 && word6 == 0xffff {
+                confirm = true;
+            }
+        } else if end > off + 2 {
+            echo_cmds.push(payload[off..end].to_vec());
+        }
+        off = end;
+    }
+    let batch_time = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let local_slot = session.local_slot() as u8;
+    let occupied = session.current_room_occupied();
+    if !session.gameplay_ready_sent {
+        session.gameplay_ready_sent = true;
+        let mut cmds: Vec<Vec<u8>> = Vec::new();
+        for slot in &occupied {
+            cmds.push(payload::gameplay_slot_ready(*slot as u16));
+        }
+        if cmds.is_empty() {
+            cmds = (0..12u16).map(payload::gameplay_slot_ready).collect();
+        }
+        let batch = payload::gameplay_command_batch(local_slot, &cmds);
+        if let Some(room_index) = session.room_index {
+            broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &batch, None);
+        } else {
+            session.send(OP_STAGE_SYNC, &batch)?;
+        }
+    }
+    if confirm && !session.gameplay_confirm_sent {
+        session.gameplay_confirm_sent = true;
+        let batch = payload::gameplay_command_batch(local_slot, &[payload::gameplay_confirm()]);
+        if let Some(room_index) = session.room_index {
+            broadcast_to_room(&session.state, room_index, OP_STAGE_SYNC, &batch, None);
+        } else {
+            session.send(OP_STAGE_SYNC, &batch)?;
+        }
+    }
+    if !echo_cmds.is_empty() {
+        let batch = payload::gameplay_command_batch_with_time(local_slot, batch_time, &echo_cmds);
+        if let Some(room_index) = session.room_index {
+            broadcast_to_room(
+                &session.state,
+                room_index,
+                OP_STAGE_SYNC,
+                &batch,
+                Some(session.client_id),
+            );
+        }
+        session.send(OP_STAGE_SYNC, &batch)?;
+    }
+    let _ = sender_slot;
     Ok(())
 }
 
@@ -1863,6 +2873,95 @@ mod tests {
     }
 
     #[test]
+    fn rank_locks_treat_zero_and_invalid_ranges_as_unrestricted() {
+        assert!(rank_allowed(0, 0, 1));
+        assert!(rank_allowed(10, 0, 1));
+        assert!(rank_allowed(10, 5, 1));
+        assert!(rank_allowed(1, 101, 1));
+        assert!(rank_allowed(5, 10, 5));
+        assert!(rank_allowed(5, 10, 10));
+        assert!(!rank_allowed(5, 10, 4));
+        assert!(!rank_allowed(5, 10, 11));
+    }
+
+    #[test]
+    fn room_modes_are_limited_to_pvp_and_pvm() {
+        assert!(valid_room_mode(0));
+        assert!(valid_room_mode(1));
+        assert!(!valid_room_mode(2));
+        assert!(!valid_room_mode(255));
+        assert!(Room::valid_map_for_mode(0, 0));
+        assert!(Room::valid_map_for_mode(0, 2));
+        assert!(!Room::valid_map_for_mode(0, 5));
+        assert!(Room::valid_map_for_mode(1, 5));
+        assert!(Room::valid_map_for_mode(1, 7));
+        assert!(!Room::valid_map_for_mode(1, 2));
+        assert!(!Room::valid_map_for_mode(1, 0));
+    }
+
+    #[test]
+    fn kick_ban_clears_when_host_changes() {
+        let mut info = payload::RoomInfo::new("R");
+        info.max_players = 12;
+        info.map_id = 2;
+        apply_map_rules(&mut info, 2);
+        let mut room = Room::new(info);
+        let c = CharacterRecord {
+            id: 1,
+            account_id: 11,
+            name: "Alice".into(),
+            rank: 1,
+            rank_point: 0,
+            win: 0,
+            loss: 0,
+            dishonor_time: 0,
+            dishonor_point: 0,
+            cra: 30000,
+            cash: 0,
+            guild_name: String::new(),
+            created_at: 0,
+        };
+        room.add_member(MemberInfo {
+            client_id: 1,
+            character: c.clone(),
+        })
+        .unwrap();
+        let other = CharacterRecord {
+            id: 2,
+            account_id: 22,
+            name: "Bob".into(),
+            ..c
+        };
+        room.add_member(MemberInfo {
+            client_id: 2,
+            character: other,
+        })
+        .unwrap();
+        room.banned_accounts.insert(22, 1);
+        assert!(room.is_banned(22));
+        // Host leaves -> host_client changes -> bans clear.
+        assert!(room.remove_member(1));
+        assert!(!room.is_banned(22));
+        assert_eq!(room.host_client, Some(2));
+    }
+
+    #[test]
+    fn chat_payload_validation_and_rewriting() {
+        let general = build_general_chat("Alice", b"hello");
+        assert_eq!(general.len(), 17 + 5 + 1);
+        assert_eq!(parse_general_chat(&general).unwrap(), b"hello");
+        assert!(parse_general_chat(&general[..general.len() - 1]).is_none());
+        assert!(parse_general_chat(&build_general_chat("Alice", b"")).is_none());
+        assert!(parse_general_chat(&build_general_chat("Alice", b"a\nb")).is_none());
+
+        let team = build_team_chat(1, "Alice", b"gl hf");
+        assert_eq!(team.len(), 2 + 17 + 5 + 1);
+        assert_eq!(parse_team_chat(&team).unwrap(), b"gl hf");
+        assert!(parse_team_chat(&team[..team.len() - 1]).is_none());
+        assert!(parse_team_chat(&build_team_chat(1, "Alice", b"")).is_none());
+    }
+
+    #[test]
     fn wr_tab_lists_only_waiting_non_full_rooms() {
         assert!(listed_on_wr_tab(&row(1, 3, 12)));
         assert!(!listed_on_wr_tab(&row(0, 0, 12)));
@@ -1896,7 +2995,7 @@ mod tests {
         let slot = room
             .add_member(MemberInfo {
                 client_id: 7,
-                character: c,
+                character: c.clone(),
             })
             .unwrap();
         assert_eq!(room.slot_of(7), Some(slot));
@@ -1904,5 +3003,34 @@ mod tests {
         room.remove_member(7);
         assert_eq!(room.member_count(), 0);
         assert!(room.host_client.is_none());
+
+        // Two players: slot 0 (team 0) explicit Darkness pick, slot 6
+        // (team 1) timed-out/unpicked -> gets a random Light hero.
+        let mut info = payload::RoomInfo::new("R");
+        info.max_players = 12;
+        info.map_id = 2;
+        apply_map_rules(&mut info, 2);
+        let mut room = Room::new(info);
+        let s0 = room
+            .add_member(MemberInfo {
+                client_id: 1,
+                character: c.clone(),
+            })
+            .unwrap();
+        let s1 = room
+            .add_member(MemberInfo {
+                client_id: 2,
+                character: c,
+            })
+            .unwrap();
+        let isabelle = 0x6EC1_9874u32;
+        room.hero_picks[s0] = isabelle;
+        room.hero_picks[s1] = 0;
+        let (resolved, display) = resolve_hero_picks(&room);
+        assert_eq!(resolved[s0], isabelle);
+        assert_eq!(display[s0], isabelle);
+        assert!(resolved[s1] >= 2);
+        assert!(payload::hero_pool_for_team(1).contains(&resolved[s1]));
+        assert_eq!(display[s1], 1); // Random marker preserved for 1019.
     }
 }

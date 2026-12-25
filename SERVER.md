@@ -47,7 +47,7 @@ Channel rows in `1004` are game-server endpoints (the client always dials port 1
 
 ## Admin protocol & `dalctl`
 
-Each service binds an admin TCP listener on `127.0.0.1` by default: login `11000`, world `11001`, game `11003` (override with `--admin-port`; `0` disables). Optional `--admin-token` must match the request `token`. Requests/responses are JSON lines:
+Each service binds an admin TCP listener on `127.0.0.1` by default: login `11000`, world `11001`, game `11003` (override with `--admin-port`; `0` disables). Optional `--admin-token` must match the request `token`. Requests/responses are JSON lines. In `dal_all` (one process, three admin ports, one shared in-process log bus) each `subscribe_logs` stream filters to lines tagged for its own service (`login`/`world`/`game`), so attached `dalctl` consoles do not see or mislabel other services' logs; `OP_CHANNEL_LIST` (1004) is emitted only by the world service.
 
 ```
 {"cmd":"status"}
@@ -112,6 +112,6 @@ cargo xtask package --version v0.1.0 --out dist
 ```
 
 * `stage` copies the patched client, server binaries and both launcher names (`DAL_Restored_Local.exe` / `DAL_Restored_Online.exe`) into `dist/dev` and hardlinks the large asset directories, so the real layout can be tested without packaging.
-* `package-client` builds `DAL_Restored-<version>-windows-x64.zip` (`client/`, `server/`, both launchers, `launcher.toml`, `README.txt` copied from `launcher/END_USER_README.txt`; excludes `*.bak`, `SAVE`, `XTrap`, cached `FILELIST.DAT`).
+* `package-client` builds `dal-restored-<version>-windows-x64.zip` (`client/`, `server/`, both launchers, `launcher.toml`, `README.txt` copied from `launcher/END_USER_README.txt`; excludes `*.bak`, `SAVE`, `XTrap`, cached `FILELIST.DAT`).
 * `package-server` builds `dal-servers-<version>-<linux-x64|linux-arm64|windows-x64|macos-arm64|macos-x64>.zip`.
 * `.github/workflows/release.yml` runs the same `xtask` commands on `v*` tag pushes (and `workflow_dispatch`), then creates/updates a **draft** GitHub Release with all zips attached. Publishing is manual.

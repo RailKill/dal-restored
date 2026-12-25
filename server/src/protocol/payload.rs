@@ -268,6 +268,14 @@ pub fn lobby_exit_ack() -> [u8; 2] {
     [0x01, 0x00]
 }
 
+/// Opcode-3038 (0xBDE) room kick / leave notice payload (`[1][0]` + name).
+pub fn room_kick(name: &str) -> Vec<u8> {
+    let mut payload = vec![0x01, 0x00];
+    payload.extend_from_slice(name.as_bytes());
+    payload.push(0);
+    payload
+}
+
 /// Opcode-3008 (0xBC0) ack payload -- 73 bytes (registered size 0x49):
 /// `[result u8 = 1][reserved u8 = 0]` + 71-byte room block. Gameplay pump
 /// `FUN_00461030` requires `payload[0] == 1`, copies 71 B from `payload+2`

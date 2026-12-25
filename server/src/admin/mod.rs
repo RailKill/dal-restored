@@ -42,7 +42,7 @@ pub fn start(
                     let handler = Arc::clone(&handler);
                     let token = token.clone();
                     thread::spawn(move || {
-                        if let Err(err) = handle_client(stream, handler, token) {
+                        if let Err(err) = handle_client(stream, server_name, handler, token) {
                             log::log(&format!("[{server_name}] admin client error: {err}"));
                         }
                     });
@@ -59,6 +59,7 @@ pub fn start(
 
 fn handle_client(
     stream: TcpStream,
+    server_name: &'static str,
     handler: AdminHandler,
     token: Option<String>,
 ) -> io::Result<()> {
@@ -104,6 +105,14 @@ fn handle_client(
             loop {
                 match rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(line) => {
+                        // In `dal_all` all three services share one in-process
+                        // log bus; only forward this endpoint's service lines.
+                        if matches!(
+                            log::line_service(&line),
+                            Some(service) if service != server_name
+                        ) {
+                            continue;
+                        }
                         let event = json!({"event": "log", "line": line});
                         if writeln!(writer, "{event}").is_err() || writer.flush().is_err() {
                             return Ok(());

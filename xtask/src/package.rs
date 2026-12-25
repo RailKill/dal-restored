@@ -364,7 +364,7 @@ pub fn package_client(
     }
     let stage_dir = out_dir.join(".stage-client");
     stage_client(root, &stage_dir, release, no_build, bin_dir_override)?;
-    let zip_name = format!("DAL_Restored-{version}-windows-x64.zip");
+    let zip_name = format!("dal-restored-{version}-windows-x64.zip");
     let zip_path = out_dir.join(&zip_name);
     let res = zip_tree(&zip_path, &stage_dir);
     let _ = fs::remove_dir_all(&stage_dir);
