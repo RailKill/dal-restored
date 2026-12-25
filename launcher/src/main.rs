@@ -18,7 +18,7 @@ static CONSOLE_LOG: AtomicBool = AtomicBool::new(false);
 
 /// Expected SHA-256 of the patched client binaries shipped by xtask.
 pub const EXPECTED_DAL_RUN_SHA: &str =
-    "bb24651c3bdb2589b00e62e52ba90e91d3f0fc18732b7ca2fe15a0cf52e91eab";
+    "c6819c4b36eea6f2661d0c1833644b4a5074f7c7aa83a08622243e62d5a36d5b";
 pub const EXPECTED_DAL_PATCH_SHA: &str =
     "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
 pub const EXPECTED_DAL_EXE_SHA: &str =

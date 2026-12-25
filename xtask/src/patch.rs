@@ -12,7 +12,7 @@ pub const PRISTINE_DAL_PATCH_SHA: &str =
     "5a4513a12f26622977af89094a264969adfc0d36208a0a9e5376a879e6db8937";
 
 pub const PATCHED_DAL_RUN_SHA: &str =
-    "bb24651c3bdb2589b00e62e52ba90e91d3f0fc18732b7ca2fe15a0cf52e91eab";
+    "c6819c4b36eea6f2661d0c1833644b4a5074f7c7aa83a08622243e62d5a36d5b";
 pub const PATCHED_DAL_PATCH_SHA: &str =
     "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
 
@@ -115,6 +115,20 @@ const RESULT_RENDER_NULL_GUARD: &[u8] = &[
     0xff,
 ];
 
+/// Cave stub at VA 0x5ef300 (file offset 0x1dd700). `FUN_004667C0` rebuilds
+/// the room-page map and time-limit dropdowns on every `1007`; clear both
+/// item lists before repopulating. The map branch also resets its parallel
+/// index vectors at screen+0x950/+0x960. Replays the overwritten
+/// `mov eax,[esi+0x93c]` and jumps back to 0x466a4d.
+const ROOM_MAP_AND_TIME_LIST_CLEAR: &[u8] = &[
+    0x56, 0x8b, 0x86, 0x00, 0x09, 0x00, 0x00, 0x8b, 0x80, 0x04, 0x03, 0x00, 0x00, 0x8d, 0xb0,
+    0x8c, 0x02, 0x00, 0x00, 0xe8, 0xc8, 0x98, 0xeb, 0xff, 0x8b, 0x04, 0x24, 0x8b, 0x80, 0x00,
+    0x09, 0x00, 0x00, 0x8b, 0x80, 0x08, 0x03, 0x00, 0x00, 0x8d, 0xb0, 0x8c, 0x02, 0x00, 0x00,
+    0xe8, 0xae, 0x98, 0xeb, 0xff, 0x5e, 0x8b, 0x86, 0x54, 0x09, 0x00, 0x00, 0x89, 0x86, 0x58,
+    0x09, 0x00, 0x00, 0x8b, 0x86, 0x64, 0x09, 0x00, 0x00, 0x89, 0x86, 0x68, 0x09, 0x00, 0x00,
+    0x8b, 0x86, 0x3c, 0x09, 0x00, 0x00, 0xe9, 0xf7, 0x76, 0xe7, 0xff,
+];
+
 fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
     // Legacy patches preserve all pre-existing DAL.run changes.
     apply_legacy(data, LEGACY_DAL_RUN, "DAL.run")?;
@@ -170,6 +184,13 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
     // server-provided roster/CRA data instead of greying/hiding them. These
     // branches tested `app+0x8f8[slot]` (left flag) and skipped class color
     // and the CRA/CRA_SUB widgets for departed players.
+    apply(
+        data,
+        0x65e47,
+        &[0xe9, 0xb4, 0xa2, 0x08, 0x00],
+        &[0xe9, 0xb4, 0x88, 0x18, 0x00],
+        "DAL.run:room_map_and_time_list_clear_redirect",
+    )?;
     apply(
         data,
         0x5095a,
@@ -236,6 +257,12 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
         return Err("DAL.run: cave stub exceeds .cave raw size".into());
     }
     raw[0x200..stub_end].copy_from_slice(RESULT_RENDER_NULL_GUARD);
+    let clear_stub_off = 0x300;
+    let clear_stub_end = clear_stub_off + ROOM_MAP_AND_TIME_LIST_CLEAR.len();
+    if clear_stub_end > raw.len() {
+        return Err("DAL.run: room dropdown clear stub exceeds .cave raw size".into());
+    }
+    raw[clear_stub_off..clear_stub_end].copy_from_slice(ROOM_MAP_AND_TIME_LIST_CLEAR);
     data.extend_from_slice(&raw);
     Ok(())
 }
