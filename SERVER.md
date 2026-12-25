@@ -28,7 +28,7 @@ Source layout (`server/src/`):
 * `PERSIST=0` selects the in-memory backend. Login accepts any username/password and creates a guest account with an ephemeral starter character named after the username (created once at account creation; deleting it stays deleted until restart). Defaults: rank 1, 0 dishonor/rank points, no guild, 30,000 CRA.
 * `PERSIST=1` accounts start with zero characters; players create up to 3 via client `2003`/`3003` and delete via `2004`/`3004`.
 * `dal_all` defaults to `--persist 0` for LAN/demo use; pass `--persist 1 --db-url ...` to persist.
-* Game rooms are ephemeral in-memory state; match submissions (`1013`) are stored in the `matches` table.
+* Game rooms are ephemeral in-memory state; match submissions (`1013`) are stored in the `matches` table. A PLAYING room keeps a match roster snapshot (including departed players) for result-screen data until all active players submit `1013`; it is then reset to WAITING with only active members, all ready flags cleared, and host transferred if the previous host left. Waiting-room chat (`1021`, channel 2) is broadcast to all room members; closing slots reduces the `1006` row's `players_max`. A 250 ms watchdog enforces hard PLAYING caps (2 h PVP / 12 h PVM from gameplay entry), sends targeted `3026` system-chat warnings (10m/5m/1m/10s for PVP; 1h/10m/5m/1m/10s for PVM), force-exits affected players with `3008`, resets the room to WAITING, and pushes a waiting-room `1021` timeout notice; a player leaving after gameplay entry also arms a 45 s result-completion deadline.
 
 ### SQLite schema (same logical tables in Postgres)
 

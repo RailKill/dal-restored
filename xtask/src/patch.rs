@@ -12,7 +12,7 @@ pub const PRISTINE_DAL_PATCH_SHA: &str =
     "5a4513a12f26622977af89094a264969adfc0d36208a0a9e5376a879e6db8937";
 
 pub const PATCHED_DAL_RUN_SHA: &str =
-    "bf94a8ab71e21e48e3fbf6213f6802788b601060619775ce4987326ecf405e8d";
+    "bb24651c3bdb2589b00e62e52ba90e91d3f0fc18732b7ca2fe15a0cf52e91eab";
 pub const PATCHED_DAL_PATCH_SHA: &str =
     "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
 
@@ -105,6 +105,16 @@ fn patch_dal_patch(data: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Cave stub at VA 0x5ef200 (RVA 0x1ef200, file offset 0x1dd600).
+/// Replays the overwritten `mov ebx,edx; push edi; mov [esp+0x52c],eax`
+/// prologue of `FUN_004510F0`, substituting `app+0x74D7` when EDX is NULL,
+/// then jumps back to 0x451126.
+const RESULT_RENDER_NULL_GUARD: &[u8] = &[
+    0x8b, 0xda, 0x85, 0xdb, 0x75, 0x0c, 0x8b, 0x1d, 0x40, 0x7b, 0x5d, 0x00, 0x8d, 0x9b, 0xd7,
+    0x74, 0x00, 0x00, 0x57, 0x89, 0x84, 0x24, 0x2c, 0x05, 0x00, 0x00, 0xe9, 0x07, 0x1f, 0xe6,
+    0xff,
+];
+
 fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
     // Legacy patches preserve all pre-existing DAL.run changes.
     apply_legacy(data, LEGACY_DAL_RUN, "DAL.run")?;
@@ -143,6 +153,45 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
         apply(data, *offset, *before, *after, name)?;
     }
 
+    // Result-screen renderer NULL block guard: FUN_004510F0(obj, NULL, phase)
+    // is called by the 1070 result-go handler (and the tutorial result-init
+    // path), but the renderer dereferences the 1007 roster block in non-tutorial
+    // modes. Redirect the prologue to a cave stub that substitutes
+    // app+0x74D7 (`[DAT_005D7B40] + 0x74D7`) when EDX (block ptr) is NULL.
+    apply(
+        data,
+        0x5051c,
+        &[0x8b, 0xda, 0x57, 0x89, 0x84],
+        &[0xe9, 0xdf, 0xe0, 0x19, 0x00],
+        "DAL.run:result_render_null_block_guard_site",
+    )?;
+
+    // Result screen: render rows for players that left the match from the
+    // server-provided roster/CRA data instead of greying/hiding them. These
+    // branches tested `app+0x8f8[slot]` (left flag) and skipped class color
+    // and the CRA/CRA_SUB widgets for departed players.
+    apply(
+        data,
+        0x5095a,
+        &[0x75, 0x2a],
+        &[0x90, 0x90],
+        "DAL.run:result_left_class_color",
+    )?;
+    apply(
+        data,
+        0x50b53,
+        &[0x0f, 0x85, 0x5d, 0x02, 0x00, 0x00],
+        &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        "DAL.run:result_left_cra_pvp",
+    )?;
+    apply(
+        data,
+        0x50dc7,
+        &[0x0f, 0x85, 0xde, 0x00, 0x00, 0x00],
+        &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        "DAL.run:result_left_cra_pvm",
+    )?;
+
     // Add a read/write/execute `.cave` section at VA 0x5ef000 (RVA 0x1ef000)
     // containing the port parser, the three stubs and their strings/globals.
     if u16::from_le_bytes([data[0x14e], data[0x14f]]) != 4 {
@@ -178,7 +227,15 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
         ));
     }
     let mut raw = vec![0u8; 0x1000];
+    if DAL_RUN_CAVE.len() > 0x200 {
+        return Err("DAL.run: cave stub overlaps existing cave code".into());
+    }
     raw[..DAL_RUN_CAVE.len()].copy_from_slice(DAL_RUN_CAVE);
+    let stub_end = 0x200 + RESULT_RENDER_NULL_GUARD.len();
+    if stub_end > raw.len() {
+        return Err("DAL.run: cave stub exceeds .cave raw size".into());
+    }
+    raw[0x200..stub_end].copy_from_slice(RESULT_RENDER_NULL_GUARD);
     data.extend_from_slice(&raw);
     Ok(())
 }

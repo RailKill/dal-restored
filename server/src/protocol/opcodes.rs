@@ -186,6 +186,12 @@ pub const OP_LOAD_GAME: u16 = 1020; // 0x3FC
 /// name and renders `"name : message"` in the Team Chatting box; the mock
 /// echoes the payload back verbatim so the line appears.
 pub const OP_TEAM_CHAT: u16 = 1021; // 0x3FD
+/// Server -> client: chat/status line rendered in the gameplay chat box.
+/// Payload matches `build_team_chat(1, name, message)`:
+/// `[0x01][0x00][name;17 bytes][NUL-terminated message]`. Handler
+/// `FUN_00436250` case `0xBD2` -> `FUN_0040BBF0` displays
+/// `"name : message"` in the chat widget (pink status color).
+pub const OP_CHAT_STATUS: u16 = 3026; // 0xBD2
 /// Client -> game server: hero-selection cancel, sent by the Cancel button
 /// on the hero selection screen (send site ~0x43C050, registered size 6).
 pub const OP_HERO_CANCEL_REQ: u16 = 2041; // 0x7F9

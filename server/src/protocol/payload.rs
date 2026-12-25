@@ -305,8 +305,10 @@ pub fn player_info(guild_name: &str, character: &Character) -> Vec<u8> {
 ///   `+0x30..+0x40` character block, same mirrored layout as 3005's room
 ///   block (class / rank_point / win / loss / dishonor_time /
 ///   dishonor_point).
-/// * `+0x49`/`+0x4D` dwords -> `app+0x7087`/`app+0x708B`.
-/// * `+0x51` 192-byte score block -> `obj+0x964`.
+/// * `+0x49`/`+0x4D` dwords -> `app+0x7087`/`app+0x708B` (CRA low/high).
+/// * `+0x51` 192-byte per-slot score block -> `obj+0x964` (12 x 16 B;
+///   dword `+0x00` is the base CRA shown by the result screen for slot k,
+///   `+0x04` bonus, `+0x08` penalty, `+0x0C` PVM bonus).
 /// * `+0x111` dword card_count -> `obj+0x211` (1 -> phase 4, >1 -> card data).
 /// * `+0x115` 360-byte card data -> `app+0x709B`, read only when card_count>1.
 pub fn result_data(
@@ -314,6 +316,7 @@ pub fn result_data(
     character: &Character,
     result_code: u16,
     card_count: u32,
+    slot_cra: &[u32; ROSTER_SLOTS],
 ) -> Vec<u8> {
     const PLAYER_INFO_BLOCK: usize = 71;
     const SCORE_BLOCK: usize = 192;
@@ -327,7 +330,14 @@ pub fn result_data(
         guild_name,
         character,
     );
-    // app+0x7087 and app+0x708B stay zero.
+    // CRA balance (low/high dwords at payload +0x49/+0x4D -> app+0x7087/8B).
+    payload[0x49..0x51].copy_from_slice(&character.cra.to_le_bytes());
+    // Per-slot result CRA table (12 x 16 B at payload +0x51 -> obj+0x964).
+    let score_offset = 2 + PLAYER_INFO_BLOCK + 4 + 4;
+    for (slot, cra) in slot_cra.iter().enumerate() {
+        let entry = score_offset + slot * 16;
+        payload[entry..entry + 4].copy_from_slice(&cra.to_le_bytes());
+    }
     let card_offset = 2 + PLAYER_INFO_BLOCK + 4 + 4 + SCORE_BLOCK;
     payload[card_offset..card_offset + 4].copy_from_slice(&card_count.to_le_bytes());
     payload
@@ -1306,7 +1316,10 @@ mod tests {
     #[test]
     fn result_data_layout() {
         let c = Character::new("test");
-        let payload = result_data("Some Guild", &c, 0, 1);
+        let mut slot_cra = [0u32; ROSTER_SLOTS];
+        slot_cra[0] = 12_345;
+        slot_cra[6] = 67_890;
+        let payload = result_data("Some Guild", &c, 0, 1, &slot_cra);
         assert_eq!(payload.len(), 637);
         assert_eq!(&payload[0..2], &[0, 0]);
         assert_eq!(&payload[4..15], b"Some Guild\0");
@@ -1314,6 +1327,9 @@ mod tests {
         assert_eq!(&payload[2 + 0x30..2 + 0x34], &1u32.to_le_bytes()); // class
         assert_eq!(&payload[2 + 0x34..2 + 0x38], &0u32.to_le_bytes()); // rank_point
         assert_eq!(&payload[2 + 0x3E..2 + 0x40], &0u16.to_le_bytes()); // dishonor_point
+        assert_eq!(&payload[0x49..0x51], &c.cra.to_le_bytes()); // CRA balance
+        assert_eq!(&payload[0x51..0x55], &12_345u32.to_le_bytes());
+        assert_eq!(&payload[0x51 + 6 * 16..0x51 + 6 * 16 + 4], &67_890u32.to_le_bytes());
         assert_eq!(&payload[273..277], &1u32.to_le_bytes());
     }
 

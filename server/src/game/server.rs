@@ -24,7 +24,8 @@ use crate::protocol::credentials;
 use crate::protocol::payload::{self, Character};
 use crate::protocol::{
     OP_CHALLENGE, OP_CHANGE_TEAM_REQ, OP_CHANGE_TEAM_RES, OP_CHAT_RESTRICT,
-    OP_CHAT_UNRESTRICT, OP_CHAT_USER_LIST_REFRESH_REQ, OP_CHAT_USER_LIST_RES, OP_CLOSE_SLOT_REQ,
+    OP_CHAT_STATUS, OP_CHAT_UNRESTRICT, OP_CHAT_USER_LIST_REFRESH_REQ,
+    OP_CHAT_USER_LIST_RES, OP_CLOSE_SLOT_REQ,
     OP_CLOSE_SLOT_RES, OP_ENTER_LOBBY_RES,
     OP_GAME_ENTER_ACK, OP_GAME_EXIT_REQ, OP_GAME_EXIT_RES, OP_GAME_REDIRECT, OP_GAME_START_REQ,
     OP_GAME_START_RES, OP_GENERAL_CHAT, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES,
@@ -63,6 +64,14 @@ const CHAT_SPAM_WINDOW: Duration = Duration::from_secs(5);
 const CHAT_SPAM_STRIKES: u8 = 3;
 const CHAT_MUTE_DURATION: Duration = Duration::from_secs(60);
 const CHAT_MAX_MESSAGE_BYTES: usize = 200;
+/// Fallback timeout for a pending result when a player leaves during a match.
+const RESULT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Hard PLAYING safety caps (measured from gameplay entry).
+const PLAYING_TIMEOUT_PVP: Duration = Duration::from_secs(2 * 60 * 60);
+const PLAYING_TIMEOUT_PVM: Duration = Duration::from_secs(12 * 60 * 60);
+/// Remaining-time warning thresholds in seconds (descending).
+const PVP_WARNING_THRESHOLDS: &[u64] = &[600, 300, 60, 10];
+const PVM_WARNING_THRESHOLDS: &[u64] = &[3600, 600, 300, 60, 10];
 
 const WAITING_ROOM_PAGES: u16 = 99;
 const WAITING_ROOM_ROWS_PER_PAGE: u16 = 10;
@@ -109,6 +118,19 @@ struct Room {
     loading_done: [bool; payload::ROSTER_SLOTS],
     loading_active: bool,
     entry_sent: bool,
+    /// Roster snapshot of the current match, including players that left
+    /// mid-game, so result-screen 1007/1014 data stays complete until the
+    /// match is finished and the room is reset to WAITING.
+    match_slots: [Option<MemberInfo>; payload::ROSTER_SLOTS],
+    match_teams: [u8; payload::ROSTER_SLOTS],
+    /// Active slots that have submitted their 1013 result payload.
+    result_submitted: [bool; payload::ROSTER_SLOTS],
+    /// Hard PLAYING deadline (set once all players enter gameplay).
+    playing_deadline: Option<Instant>,
+    /// Bitmask of playing warning thresholds already sent.
+    playing_warnings_sent: u8,
+    /// Fallback deadline for completing the result phase after a leave.
+    result_deadline: Option<Instant>,
     /// account_id -> host client_id that issued the kick; cleared when the host changes.
     banned_accounts: HashMap<i64, u64>,
     /// 1 = waiting, 2 = playing
@@ -149,6 +171,12 @@ impl Room {
             loading_done: [false; payload::ROSTER_SLOTS],
             loading_active: false,
             entry_sent: false,
+            match_slots: std::array::from_fn(|_| None),
+            match_teams: [0u8; payload::ROSTER_SLOTS],
+            result_submitted: [false; payload::ROSTER_SLOTS],
+            playing_deadline: None,
+            playing_warnings_sent: 0,
+            result_deadline: None,
             banned_accounts: HashMap::new(),
             status: 1,
         }
@@ -267,12 +295,66 @@ impl Room {
         self.refresh_host();
     }
 
+    fn using_match_roster(&self) -> bool {
+        self.status == 2 && self.match_slots.iter().any(|slot| slot.is_some())
+    }
+
+    fn snapshot_match(&mut self) {
+        self.match_slots = self.slots.clone();
+        self.match_teams = self.teams;
+        self.result_submitted = [false; payload::ROSTER_SLOTS];
+        self.playing_deadline = None;
+        self.playing_warnings_sent = 0;
+        self.result_deadline = None;
+    }
+
+    fn start_playing_clock(&mut self) {
+        let timeout = match self.info.mode {
+            0 => Some(PLAYING_TIMEOUT_PVP),
+            1 => Some(PLAYING_TIMEOUT_PVM),
+            _ => None,
+        };
+        self.playing_deadline = timeout.map(|duration| Instant::now() + duration);
+        self.playing_warnings_sent = 0;
+        self.result_deadline = None;
+    }
+
+    fn arm_result_deadline(&mut self) {
+        if self.result_deadline.is_none() {
+            self.result_deadline = Some(Instant::now() + RESULT_TIMEOUT);
+        }
+    }
+
+    fn finish_match(&mut self) {
+        self.match_slots = std::array::from_fn(|_| None);
+        self.match_teams = [0u8; payload::ROSTER_SLOTS];
+        self.result_submitted = [false; payload::ROSTER_SLOTS];
+        self.playing_deadline = None;
+        self.playing_warnings_sent = 0;
+        self.result_deadline = None;
+        self.hero_hashes = [0u32; 12];
+        self.hero_picks = [0u32; payload::ROSTER_SLOTS];
+        self.hero_phase_active = false;
+        self.loading_progress = [0.0f32; payload::ROSTER_SLOTS];
+        self.loading_done = [false; payload::ROSTER_SLOTS];
+        self.loading_active = false;
+        self.entry_sent = false;
+        self.ready = [0u8; payload::ROSTER_SLOTS];
+        self.status = 1;
+        self.sync_teams();
+    }
+
     fn waiting_row(&self) -> payload::WaitingRoomRow {
+        let max = self.max_players();
+        let closed = (0..max).filter(|&index| self.closed[index]).count();
+        let players_max = (self.info.max_players as usize)
+            .saturating_sub(closed)
+            .clamp(self.member_count(), payload::ROSTER_SLOTS) as u16;
         payload::WaitingRoomRow {
             status: self.status,
             name: self.info.name.clone(),
             players: self.member_count() as u16,
-            players_max: self.info.max_players as u16,
+            players_max,
             rank_min: self.info.rank_lock_from as u32,
             rank_max: self.info.rank_lock_to as u32,
             has_password: !self.info.password.is_empty(),
@@ -284,10 +366,15 @@ impl Room {
     }
 
     fn build_payloads(&self) -> (Vec<u8>, Vec<u8>) {
+        let use_match = self.using_match_roster();
         let players: Vec<Character> = (0..payload::ROSTER_SLOTS)
             .map(|slot| {
-                self.slots[slot]
-                    .as_ref()
+                let member = if use_match {
+                    self.match_slots[slot].as_ref()
+                } else {
+                    self.slots[slot].as_ref()
+                };
+                member
                     .map(|m| m.character.to_wire())
                     .unwrap_or_else(|| Character::new(""))
             })
@@ -300,9 +387,20 @@ impl Room {
         let mut state = vec![0u8; payload::ROSTER_SLOTS * 5];
         let max = self.max_players();
         for index in 0..payload::ROSTER_SLOTS {
-            let occ = self.slots[index].is_some();
+            let member = if use_match {
+                self.match_slots[index].as_ref()
+            } else {
+                self.slots[index].as_ref()
+            };
+            let occ = member.is_some();
             let entry = if occ {
-                [2u8, self.teams[index], self.ready[index], 0, 0]
+                let team = if use_match {
+                    self.match_teams[index]
+                } else {
+                    self.teams[index]
+                };
+                let ready = if use_match { 0 } else { self.ready[index] };
+                [2u8, team, ready, 0, 0]
             } else if index >= max || self.closed[index] {
                 [1u8, 0, 0, 0, 0]
             } else {
@@ -902,6 +1000,7 @@ fn maybe_release_game_entry(state: &ServerState, room_index: u16) {
         }
         room.entry_sent = true;
         room.loading_active = false;
+        room.start_playing_clock();
         let (_, state_payload) = room.build_payloads();
         let mut hashes = [0u32; 12];
         for &slot in &occupied {
@@ -1103,9 +1202,13 @@ fn leave_room(state: &ServerState, client_id: u64, room_index: u16) {
                     rooms.remove(room_index);
                     (Some(true), None) // room removed
                 } else {
-                    // Keep status unchanged: a started match remains PLAYING
-                    // (not joinable / not reverted to WAITING) even if one
-                    // player leaves or disconnects.
+                    // Keep status PLAYING until the result phase finishes; if
+                    // a player leaves after gameplay entry, start the fallback
+                    // result-completion deadline so a missing 1013 cannot hold
+                    // the room forever.
+                    if room.status == 2 && room.entry_sent {
+                        room.arm_result_deadline();
+                    }
                     (Some(false), slot) // room kept, members remain
                 }
             } else {
@@ -1133,6 +1236,173 @@ fn leave_room(state: &ServerState, client_id: u64, room_index: u16) {
     }
     if outcome.is_some() {
         refresh_room_lists(state);
+    }
+}
+
+/// Reset a finished PLAYING room back to the WAITING state: drop the match
+/// snapshot, clear every ready flag, hand host to an active member if needed,
+/// push the refreshed roster/slot state to the remaining members, and refresh
+/// the waiting-room list rows.
+fn finish_match_and_refresh(state: &ServerState, room_index: u16) {
+    let members = {
+        let mut rooms = state.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_index) else {
+            return;
+        };
+        if room.status != 2 {
+            return;
+        }
+        room.finish_match();
+        room.member_client_ids()
+    };
+    log::log(&format!(
+        "[game] >> match finished; room={room_index} reset to WAITING ({} player(s))",
+        members.len()
+    ));
+    broadcast_room(state, room_index, None);
+    refresh_room_lists(state);
+}
+
+fn warning_thresholds(mode: u8) -> &'static [u64] {
+    match mode {
+        0 => PVP_WARNING_THRESHOLDS,
+        1 => PVM_WARNING_THRESHOLDS,
+        _ => &[],
+    }
+}
+
+fn warning_message(threshold_secs: u64) -> String {
+    if threshold_secs >= 3600 && threshold_secs % 3600 == 0 {
+        let hours = threshold_secs / 3600;
+        format!(
+            "Match ends in {hours} hour{}.",
+            if hours == 1 { "" } else { "s" }
+        )
+    } else if threshold_secs >= 60 && threshold_secs % 60 == 0 {
+        let minutes = threshold_secs / 60;
+        format!(
+            "Match ends in {minutes} minute{}.",
+            if minutes == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("Match ends in {threshold_secs} seconds.")
+    }
+}
+
+fn send_system_chat_to_room(state: &ServerState, room_index: u16, message: &str) {
+    let body = build_team_chat(2, "[System]", message.as_bytes());
+    broadcast_to_room(state, room_index, OP_TEAM_CHAT, &body, None);
+}
+
+fn send_gameplay_warning_to_room(state: &ServerState, room_index: u16, message: &str) {
+    let body = build_team_chat(1, "[System]", message.as_bytes());
+    broadcast_to_room(state, room_index, OP_CHAT_STATUS, &body, None);
+}
+
+/// Force-reset a timed-out PLAYING room: kick the active players out via
+/// `3008` (game exit ack / leave-match transition), reset the room to WAITING,
+/// then after the client fade send fresh 1007/1008 and a waiting-room system
+/// chat message to the affected players only.
+fn force_finish_room(state: &Arc<ServerState>, room_index: u16, waiting_message: &str) {
+    let members: Vec<(u64, CharacterRecord)> = {
+        let mut rooms = state.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_index) else {
+            return;
+        };
+        if room.status != 2 {
+            return;
+        }
+        let members: Vec<(u64, CharacterRecord)> = room
+            .occupied_slots()
+            .into_iter()
+            .filter_map(|slot| {
+                room.slots[slot]
+                    .as_ref()
+                    .map(|member| (member.client_id, member.character.clone()))
+            })
+            .collect();
+        if members.is_empty() {
+            rooms.remove(room_index);
+            return;
+        }
+        room.finish_match();
+        members
+    };
+    log::log(&format!(
+        "[game] >> match timeout; room={room_index} force-exiting {} player(s)",
+        members.len()
+    ));
+    for (client_id, character) in &members {
+        if let Some(stream) = client_stream(state, *client_id) {
+            let wire = character.to_wire();
+            let ack = payload::game_exit_ack(&wire.guild_name, &wire);
+            let _ = send_shared(&stream, OP_GAME_EXIT_RES, &ack);
+        }
+    }
+    refresh_room_lists(state);
+    let state = Arc::clone(state);
+    let waiting_message = waiting_message.to_string();
+    std::thread::spawn(move || {
+        log::set_thread_service("game");
+        // Let the client finish the ~0.8 s leave-match fade before pushing
+        // the waiting-room roster and chat line.
+        std::thread::sleep(Duration::from_millis(1000));
+        {
+            let rooms = state.rooms.lock().unwrap();
+            let Some(room) = rooms.get(room_index) else {
+                return;
+            };
+            if room.status != 1 {
+                return;
+            }
+        }
+        broadcast_room(&state, room_index, None);
+        refresh_room_lists(&state);
+        send_system_chat_to_room(&state, room_index, &waiting_message);
+    });
+}
+
+fn tick_room_deadlines(state: &Arc<ServerState>) {
+    let now = Instant::now();
+    let mut warnings: Vec<(u16, String)> = Vec::new();
+    let mut expired: Vec<(u16, &'static str)> = Vec::new();
+    {
+        let mut rooms = state.rooms.lock().unwrap();
+        for index in 0..rooms.rooms.len() {
+            let Some(room) = rooms.rooms[index].as_mut() else {
+                continue;
+            };
+            if room.status != 2 {
+                continue;
+            }
+            if let Some(deadline) = room.result_deadline {
+                if deadline <= now {
+                    expired.push((index as u16, "Match result timed out."));
+                    continue;
+                }
+            }
+            if let Some(deadline) = room.playing_deadline {
+                if deadline <= now {
+                    expired.push((index as u16, "Match time limit reached."));
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(now).as_secs();
+                let thresholds = warning_thresholds(room.info.mode);
+                for (threshold_index, &threshold) in thresholds.iter().enumerate() {
+                    let bit = 1u8 << threshold_index;
+                    if room.playing_warnings_sent & bit == 0 && remaining <= threshold {
+                        room.playing_warnings_sent |= bit;
+                        warnings.push((index as u16, warning_message(threshold)));
+                    }
+                }
+            }
+        }
+    }
+    for (room_index, message) in warnings {
+        send_gameplay_warning_to_room(state, room_index, &message);
+    }
+    for (room_index, message) in expired {
+        force_finish_room(state, room_index, message);
     }
 }
 
@@ -1237,6 +1507,22 @@ impl GameSession {
         self.gameplay_confirm_sent = false;
         self.result_reply_sent = false;
     }
+}
+
+fn result_cra_table(room: &Room) -> [u32; payload::ROSTER_SLOTS] {
+    let source_match = room.using_match_roster();
+    let mut table = [0u32; payload::ROSTER_SLOTS];
+    for index in 0..payload::ROSTER_SLOTS {
+        let member = if source_match {
+            room.match_slots[index].as_ref()
+        } else {
+            room.slots[index].as_ref()
+        };
+        if let Some(member) = member {
+            table[index] = member.character.cra.min(u32::MAX as u64) as u32;
+        }
+    }
+    table
 }
 
 fn guest_character(common: &CommonArgs, username: &str) -> CharacterRecord {
@@ -2028,6 +2314,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                                 changed = true;
                             }
                         }
+                        room.snapshot_match();
                         (map_id, changed, Some(phase_id))
                     } else {
                         (session.state.common.map_id, false, None)
@@ -2249,29 +2536,45 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     continue;
                 }
                 let character = session.selected_character().to_wire();
-                let channel = if let Some(room_index) = session.room_index {
+                let room_info = if let Some(room_index) = session.room_index {
                     let rooms = session.state.rooms.lock().unwrap();
-                    rooms
-                        .get(room_index)
-                        .and_then(|room| {
+                    rooms.get(room_index).map(|room| {
+                        (
+                            room.status,
                             room.slot_of(session.client_id)
                                 .map(|slot| (room.teams[slot] & 1) as u16)
-                        })
-                        .unwrap_or(0)
+                                .unwrap_or(0),
+                        )
+                    })
                 } else {
-                    0
+                    None
                 };
-                let body = build_team_chat(channel, &character.name, &message);
-                if let Some(room_index) = session.room_index {
-                    broadcast_to_room_team(
-                        &session.state,
-                        room_index,
-                        channel as u8,
-                        OP_TEAM_CHAT,
-                        &body,
-                        None,
-                    );
+                if let Some((status, team)) = room_info {
+                    if status == 1 {
+                        // Waiting/room-page chat uses channel 2 and reaches
+                        // every member of the room, not just one team.
+                        let body = build_team_chat(2, &character.name, &message);
+                        broadcast_to_room(
+                            &session.state,
+                            session.room_index.unwrap_or(0),
+                            OP_TEAM_CHAT,
+                            &body,
+                            None,
+                        );
+                    } else {
+                        let channel = team;
+                        let body = build_team_chat(channel, &character.name, &message);
+                        broadcast_to_room_team(
+                            &session.state,
+                            session.room_index.unwrap_or(0),
+                            channel as u8,
+                            OP_TEAM_CHAT,
+                            &body,
+                            None,
+                        );
+                    }
                 } else {
+                    let body = build_team_chat(2, &character.name, &message);
                     session.send(OP_TEAM_CHAT, &body)?;
                 }
             }
@@ -2345,21 +2648,51 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             OP_TUTORIAL_REQ => log::log("[game] >> tutorial-start request (1067)"),
             OP_RESULT_REQ => {
                 let character = session.selected_character().to_wire();
+                let mut slot_cra = [0u32; payload::ROSTER_SLOTS];
+                slot_cra[0] = character.cra.min(u32::MAX as u64) as u32;
                 session.send(
                     OP_RESULT_DATA,
-                    &payload::result_data(&character.guild_name, &character, 0, 1),
+                    &payload::result_data(
+                        &character.guild_name,
+                        &character,
+                        0,
+                        1,
+                        &slot_cra,
+                    ),
                 )?;
                 session.send(OP_RESULT_GO, &[0x19])?;
             }
             OP_RESULT_SUBMIT => {
                 let character = session.selected_character();
-                let (mode, map_id) = {
-                    let rooms = session.state.rooms.lock().unwrap();
-                    session
-                        .room_index
-                        .and_then(|i| rooms.get(i))
-                        .map(|r| (r.info.mode, r.info.map_id))
-                        .unwrap_or((0, 0))
+                let (mode, map_id, slot_cra, all_submitted) = {
+                    let mut rooms = session.state.rooms.lock().unwrap();
+                    if let Some(index) = session.room_index {
+                        if let Some(room) = rooms.get_mut(index) {
+                            if room.status == 2
+                                && room.slot_of(session.client_id).is_some()
+                            {
+                                let slot = room.slot_of(session.client_id).unwrap();
+                                room.result_submitted[slot] = true;
+                                let occupied = room.occupied_slots();
+                                let all_submitted = !occupied.is_empty()
+                                    && occupied
+                                        .iter()
+                                        .all(|&slot| room.result_submitted[slot]);
+                                (
+                                    room.info.mode,
+                                    room.info.map_id,
+                                    result_cra_table(room),
+                                    all_submitted,
+                                )
+                            } else {
+                                (0, 0, [0u32; payload::ROSTER_SLOTS], false)
+                            }
+                        } else {
+                            (0, 0, [0u32; payload::ROSTER_SLOTS], false)
+                        }
+                    } else {
+                        (0, 0, [0u32; payload::ROSTER_SLOTS], false)
+                    }
                 };
                 let _ = session.state.storage.insert_match(
                     session.account_id,
@@ -2376,8 +2709,10 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     session.result_reply_sent = true;
                     let wire = character.to_wire();
                     let result_payload =
-                        payload::result_data(&wire.guild_name, &wire, 0, 1);
+                        payload::result_data(&wire.guild_name, &wire, 0, 1, &slot_cra);
                     let stream = Arc::clone(&session.write_stream);
+                    let state = Arc::clone(&session.state);
+                    let room_index = session.room_index;
                     // The client still runs its gameplay pump during the
                     // ~0.8 s fade to the result screen, which would drop an
                     // immediate 1014/1070. Delay until the result screen's
@@ -2386,7 +2721,18 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         log::set_thread_service("game");
                         std::thread::sleep(Duration::from_millis(2000));
                         let _ = send_shared(&stream, OP_RESULT_DATA, &result_payload);
-                        let _ = send_shared(&stream, OP_RESULT_GO, &[0x19]);
+                        // PVP/PVM 1014 with card_count=1 already sets the
+                        // result phase to 4 and renders; only tutorial mode
+                        // needs the separate 1070 result-go packet.
+                        if mode == 2 {
+                            let _ = send_shared(&stream, OP_RESULT_GO, &[0x19]);
+                        }
+                        if all_submitted {
+                            if let Some(index) = room_index {
+                                std::thread::sleep(Duration::from_millis(150));
+                                finish_match_and_refresh(&state, index);
+                            }
+                        }
                     });
                 }
             }
@@ -2837,6 +3183,15 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         admin_handler(Arc::clone(&state)),
     )?;
 
+    let watchdog_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        log::set_thread_service("game");
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            tick_room_deadlines(&watchdog_state);
+        }
+    });
+
     let listener = net::bind_listener(args.port, "game");
     let handler: net::listener::ConnectionHandler =
         Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&state)));
@@ -3032,5 +3387,152 @@ mod tests {
         assert!(resolved[s1] >= 2);
         assert!(payload::hero_pool_for_team(1).contains(&resolved[s1]));
         assert_eq!(display[s1], 1); // Random marker preserved for 1019.
+    }
+
+    #[test]
+    fn waiting_row_capacity_excludes_closed_slots() {
+        let mut info = payload::RoomInfo::new("R");
+        info.max_players = 12;
+        apply_map_rules(&mut info, 12);
+        let mut room = Room::new(info);
+        let c = CharacterRecord {
+            id: 1,
+            account_id: 1,
+            name: "Alice".into(),
+            rank: 1,
+            rank_point: 0,
+            win: 0,
+            loss: 0,
+            dishonor_time: 0,
+            dishonor_point: 0,
+            cra: 30000,
+            cash: 0,
+            guild_name: String::new(),
+            created_at: 0,
+        };
+        room.add_member(MemberInfo {
+            client_id: 1,
+            character: c,
+        })
+        .unwrap();
+        assert_eq!((room.waiting_row().players, room.waiting_row().players_max), (1, 12));
+        room.closed[1] = true;
+        assert_eq!((room.waiting_row().players, room.waiting_row().players_max), (1, 11));
+        room.closed[2] = true;
+        assert_eq!((room.waiting_row().players, room.waiting_row().players_max), (1, 10));
+        room.closed[1] = false;
+        room.closed[2] = false;
+        assert_eq!((room.waiting_row().players, room.waiting_row().players_max), (1, 12));
+    }
+
+    #[test]
+    fn match_leave_preserves_result_roster_and_finish_resets_waiting_room() {
+        let mut info = payload::RoomInfo::new("R");
+        info.max_players = 12;
+        info.map_id = 2;
+        apply_map_rules(&mut info, 2);
+        let mut room = Room::new(info);
+        let host = CharacterRecord {
+            id: 1,
+            account_id: 1,
+            name: "Alice".into(),
+            rank: 3,
+            rank_point: 100,
+            win: 1,
+            loss: 2,
+            dishonor_time: 0,
+            dishonor_point: 0,
+            cra: 12345,
+            cash: 0,
+            guild_name: "G".into(),
+            created_at: 0,
+        };
+        let guest = CharacterRecord {
+            id: 2,
+            account_id: 2,
+            name: "Bob".into(),
+            rank: 4,
+            cra: 67890,
+            ..host.clone()
+        };
+        let host_slot = room
+            .add_member(MemberInfo {
+                client_id: 10,
+                character: host,
+            })
+            .unwrap();
+        let guest_slot = room
+            .add_member(MemberInfo {
+                client_id: 20,
+                character: guest,
+            })
+            .unwrap();
+        room.ready[host_slot] = 1;
+        room.status = 2;
+        room.snapshot_match();
+        assert_eq!(result_cra_table(&room)[host_slot], 12345);
+        assert_eq!(result_cra_table(&room)[guest_slot], 67890);
+
+        // Host leaves mid-match: active roster drops to one, host transfers,
+        // but the 1007 roster still carries the departed player for results.
+        assert!(room.remove_member(10));
+        assert_eq!(room.member_count(), 1);
+        assert_eq!(room.host_client, Some(20));
+        assert_eq!(room.info.host_slot as usize, guest_slot);
+        let (roster, state) = room.build_payloads();
+        assert_eq!(state[host_slot * 5], 2);
+        assert_eq!(state[guest_slot * 5], 2);
+        let record = 0x79 + host_slot * 0x47;
+        assert_eq!(&roster[record + 0x13..record + 0x13 + 5], b"Alice");
+        assert_eq!(result_cra_table(&room)[host_slot], 12345);
+
+        // Finishing the match resets to WAITING with only active members,
+        // zeroed ready flags, and the transferred host preserved.
+        room.finish_match();
+        assert_eq!(room.status, 1);
+        assert_eq!(room.host_client, Some(20));
+        assert_eq!(room.member_count(), 1);
+        assert!(room.ready.iter().all(|&ready| ready == 0));
+        let (roster, state) = room.build_payloads();
+        assert_eq!(state[host_slot * 5], 0);
+        assert_eq!(state[guest_slot * 5], 2);
+        let record = 0x79 + host_slot * 0x47;
+        assert!(roster[record..record + 0x47].iter().all(|&b| b == 0));
+        let row = room.waiting_row();
+        assert_eq!((row.status, row.players, row.players_max), (1, 1, 12));
+    }
+
+    #[test]
+    fn playing_deadlines_and_warning_messages_are_mode_specific() {
+        let mut info = payload::RoomInfo::new("R");
+        info.max_players = 12;
+        apply_map_rules(&mut info, 12);
+        let mut pvp = Room::new(info.clone());
+        pvp.info.mode = 0;
+        pvp.start_playing_clock();
+        assert!(pvp.playing_deadline.is_some());
+        pvp.arm_result_deadline();
+        assert!(pvp.result_deadline.is_some());
+        pvp.finish_match();
+        assert!(pvp.playing_deadline.is_none());
+        assert!(pvp.result_deadline.is_none());
+        assert_eq!(warning_thresholds(0), &[600, 300, 60, 10]);
+        assert_eq!(warning_thresholds(1), &[3600, 600, 300, 60, 10]);
+        assert_eq!(warning_thresholds(2), &[] as &[u64]);
+        assert_eq!(warning_message(3600), "Match ends in 1 hour.");
+        assert_eq!(warning_message(600), "Match ends in 10 minutes.");
+        assert_eq!(warning_message(300), "Match ends in 5 minutes.");
+        assert_eq!(warning_message(60), "Match ends in 1 minute.");
+        assert_eq!(warning_message(10), "Match ends in 10 seconds.");
+        for threshold in [3600u64, 600, 300, 60, 10] {
+            let body = build_team_chat(1, "[System]", warning_message(threshold).as_bytes());
+            assert!(body.len() <= 50, "3026 warning payload exceeds 50 B: {}", body.len());
+            assert_eq!(body[0], 1);
+            assert_eq!(body[1], 0);
+        }
+        let mut pvm = Room::new(info);
+        pvm.info.mode = 1;
+        pvm.start_playing_clock();
+        assert!(pvm.playing_deadline.is_some());
     }
 }
