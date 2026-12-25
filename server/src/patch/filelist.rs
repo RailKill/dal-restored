@@ -45,9 +45,19 @@ pub fn md5_file(path: &Path) -> io::Result<[u8; 16]> {
 
 /// Build the whole `FILELIST.DAT` body for `game_dir`.
 pub fn build(game_dir: &Path) -> io::Result<Vec<u8>> {
+    build_with_duel_ini(game_dir, None)
+}
+
+/// Build `FILELIST.DAT`, optionally substituting a joiner-facing `DUEL.INI`
+/// (the host's local `client/DUEL.INI` points at 127.0.0.1, while joiners need
+/// the advertised LAN IP).
+pub fn build_with_duel_ini(game_dir: &Path, duel_ini: Option<&Path>) -> io::Result<Vec<u8>> {
     let mut entries = Vec::new();
     for file_name in VERIFY_FILES {
-        let path = game_dir.join(file_name);
+        let path = match (file_name, duel_ini) {
+            ("DUEL.INI", Some(override_path)) => override_path.to_path_buf(),
+            _ => game_dir.join(file_name),
+        };
         let (md5, size) = match md5_file(&path) {
             Ok(digest) => (digest, fs::metadata(&path)?.len() as i32),
             Err(_) => {

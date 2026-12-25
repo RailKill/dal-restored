@@ -13,18 +13,31 @@ pub fn render(template: &str, server_ip: &str, ports: &Ports) -> String {
         .replace("{PATCH_PORT}", &ports.patch.to_string())
 }
 
-/// Rewrite `<root>/client/DUEL.INI` from the template for `server_ip` and `ports`.
-pub fn write_duel_ini(root: &Path, server_ip: &str, ports: &Ports) -> Result<(), String> {
-    let client_dir = root.join("client");
-    let template_path = client_dir.join("DUEL.INI.template");
+/// Render a DUEL.INI into `dst` from the client template for `server_ip` and `ports`.
+pub fn write_duel_ini_to(
+    root: &Path,
+    dst: &Path,
+    server_ip: &str,
+    ports: &Ports,
+) -> Result<(), String> {
+    let template_path = root.join("client").join("DUEL.INI.template");
     let template =
         std::fs::read_to_string(&template_path).unwrap_or_else(|_| EMBEDDED_TEMPLATE.to_string());
     let contents = render(&template, server_ip, ports);
     if contents.contains('{') && contents.matches('{').count() != contents.matches('}').count() {
         return Err("rendered DUEL.INI has unresolved placeholders".into());
     }
-    let dst = client_dir.join("DUEL.INI");
-    std::fs::write(&dst, contents).map_err(|e| format!("failed to write {}: {e}", dst.display()))
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(dst, contents).map_err(|e| format!("failed to write {}: {e}", dst.display()))
+}
+
+/// Rewrite `<root>/client/DUEL.INI` from the template for `server_ip` and `ports`.
+pub fn write_duel_ini(root: &Path, server_ip: &str, ports: &Ports) -> Result<(), String> {
+    let dst = root.join("client").join("DUEL.INI");
+    write_duel_ini_to(root, &dst, server_ip, ports)
 }
 
 #[cfg(test)]

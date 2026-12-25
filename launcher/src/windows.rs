@@ -20,17 +20,25 @@ use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HBRUSH
 use windows_sys::Win32::System::Console::SetConsoleTitleW;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::Shell::{
+    IsUserAnAdmin, ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{load_online_config, Ports};
-use crate::{detect_lan_ipv4, log_line, resolve_ipv4};
+use crate::{
+    detect_lan_candidates, log_line, resolve_ipv4, sha256_file, LanCandidate, EXPECTED_DAL_EXE_SHA,
+    EXPECTED_DAL_PATCH_SHA, EXPECTED_DAL_RUN_SHA,
+};
 
 const ID_HOST_IP: i32 = 101;
 const ID_JOIN_HOST: i32 = 102;
 const ID_PERSIST: i32 = 103;
+const ID_LAUNCH_CLIENT: i32 = 104;
+const ID_HOST_ADAPTER: i32 = 105;
 const ID_PORT_LOGIN: i32 = 201;
 const ID_PORT_WORLD: i32 = 202;
 const ID_PORT_GAME: i32 = 203;
@@ -54,6 +62,7 @@ const MAX_LOG_LINES: usize = 2000;
 const ADMIN_PORTS: [u16; 3] = [11000, 11001, 11003];
 
 const BM_GETCHECK_VALUE: u32 = 0x00f0;
+const BM_SETCHECK_MSG: u32 = 0x00f1;
 const BST_CHECKED_VALUE: usize = 1;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -175,6 +184,7 @@ struct UiState {
     close_btn: HWND,
     attach_proc: HANDLE,
     log_lines: usize,
+    lan_candidates: Vec<LanCandidate>,
 }
 
 impl Default for UiState {
@@ -193,6 +203,7 @@ impl Default for UiState {
             close_btn: std::ptr::null_mut(),
             attach_proc: std::ptr::null_mut(),
             log_lines: 0,
+            lan_candidates: Vec::new(),
         }
     }
 }
@@ -268,6 +279,7 @@ unsafe fn read_ports(hwnd: HWND) -> Result<Ports, String> {
 
 struct CreatedUi {
     hwnd: HWND,
+    lan_candidates: Vec<LanCandidate>,
     host_controls: Vec<HWND>,
     hosting_controls: Vec<HWND>,
     log_hwnd: HWND,
@@ -314,7 +326,11 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
     }
 
     let font = GetStockObject(DEFAULT_GUI_FONT);
-    let detected = detect_lan_ipv4();
+    let candidates = detect_lan_candidates();
+    let detected = candidates
+        .first()
+        .map(|c| c.ip.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let mut host_controls = Vec::new();
     let mut hosting_controls = Vec::new();
 
@@ -327,11 +343,11 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
 
     host(
         "STATIC",
-        "Host on this PC (LAN IPv4 to advertise):",
+        "Host on this PC (LAN IPv4 to advertise; pick an adapter or type):",
         0,
         20,
         16,
-        360,
+        420,
         18,
         0,
     );
@@ -345,6 +361,25 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         24,
         ID_HOST_IP,
     );
+    let adapter_combo = host(
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | (CBS_DROPDOWNLIST as u32) | WS_VSCROLL,
+        248,
+        36,
+        312,
+        200,
+        ID_HOST_ADAPTER,
+    );
+    if !adapter_combo.is_null() {
+        for candidate in &candidates {
+            let label = wide(&candidate.label);
+            SendMessageW(adapter_combo, CB_ADDSTRING, 0, label.as_ptr() as isize);
+        }
+        if !candidates.is_empty() {
+            SendMessageW(adapter_combo, CB_SETCURSEL, 0, 0);
+        }
+    }
     host(
         "BUTTON",
         "Save progress on this PC (SQLite, PERSIST=1)",
@@ -375,6 +410,19 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         30,
         ID_BTN_HOST,
     );
+    let launch_btn = host(
+        "BUTTON",
+        "Launch game client on this PC",
+        WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
+        240,
+        138,
+        320,
+        22,
+        ID_LAUNCH_CLIENT,
+    );
+    if !launch_btn.is_null() {
+        SendMessageW(launch_btn, BM_SETCHECK_MSG, BST_CHECKED_VALUE, 0);
+    }
 
     host(
         "STATIC",
@@ -544,6 +592,7 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
     ShowWindow(hwnd, SW_SHOW);
     Ok(CreatedUi {
         hwnd,
+        lan_candidates: candidates,
         host_controls,
         hosting_controls,
         log_hwnd,
@@ -566,6 +615,7 @@ fn show_local_dialog(root: &Path) -> Result<Option<Outcome>, String> {
         s.hosting_controls = created.hosting_controls;
         s.attach_proc = std::ptr::null_mut();
         s.log_lines = 0;
+        s.lan_candidates = created.lan_candidates;
         s.log_hwnd = created.log_hwnd;
         s.status_hwnd = created.status_hwnd;
         s.dalctl_btn = created.dalctl_btn;
@@ -682,6 +732,8 @@ unsafe fn start_hosting(hwnd: HWND) {
     };
     let checked = SendMessageW(GetDlgItem(hwnd, ID_PERSIST), BM_GETCHECK_VALUE, 0, 0);
     let persist = checked as usize == BST_CHECKED_VALUE;
+    let launch_checked = SendMessageW(GetDlgItem(hwnd, ID_LAUNCH_CLIENT), BM_GETCHECK_VALUE, 0, 0);
+    let launch_client = launch_checked as usize == BST_CHECKED_VALUE;
     let root = UI_STATE.with(|state| state.borrow().root.clone());
     if let Err(err) = crate::ini::write_duel_ini(&root, "127.0.0.1", &ports) {
         message_box(hwnd, &err, MB_OK | MB_ICONERROR);
@@ -693,7 +745,14 @@ unsafe fn start_hosting(hwnd: HWND) {
     let root_clone = root.clone();
     let ip_clone = ip.clone();
     let thread = thread::spawn(move || {
-        host_worker(root_clone, ip_clone, ports, persist, shared_clone);
+        host_worker(
+            root_clone,
+            ip_clone,
+            ports,
+            persist,
+            launch_client,
+            shared_clone,
+        );
     });
 
     let base = base_status(&ip, &ports, persist);
@@ -850,6 +909,25 @@ unsafe fn process_ui_events(hwnd: HWND) {
 unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) {
     let id = (wparam & 0xffff) as i32;
     let code = ((wparam >> 16) & 0xffff) as u32;
+    if id == ID_HOST_ADAPTER && code == CBN_SELCHANGE {
+        let combo = GetDlgItem(hwnd, ID_HOST_ADAPTER);
+        let index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if index >= 0 {
+            let ip = UI_STATE.with(|state| {
+                state
+                    .borrow()
+                    .lan_candidates
+                    .get(index as usize)
+                    .map(|c| c.ip.clone())
+            });
+            if let Some(ip) = ip {
+                let edit = GetDlgItem(hwnd, ID_HOST_IP);
+                let text = wide(&ip);
+                SetWindowTextW(edit, text.as_ptr());
+            }
+        }
+        return;
+    }
     if code != BN_CLICKED {
         return;
     }
@@ -1033,11 +1111,29 @@ pub fn run_online(root: &Path) -> Result<(), String> {
 
 fn ensure_client(root: &Path) -> Result<PathBuf, String> {
     let client = root.join("client");
-    if !client.join("DAL.exe").is_file() {
-        return Err(format!(
-            "missing client executable {}",
-            client.join("DAL.exe").display()
-        ));
+    let files = [
+        ("DAL.exe", EXPECTED_DAL_EXE_SHA),
+        ("DALPatch.run", EXPECTED_DAL_PATCH_SHA),
+        ("DAL.run", EXPECTED_DAL_RUN_SHA),
+    ];
+    for (name, expected) in files {
+        let path = client.join(name);
+        if !path.is_file() {
+            return Err(format!(
+                "missing client file {}\n\nExtract the complete release folder, including client/{name}.",
+                path.display()
+            ));
+        }
+        let actual = sha256_file(&path)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "client file {name} does not match this launcher release.\n\n\
+                 This usually means the client folder came from a different/older package.\n\
+                 Replace the whole client folder from the same release package.\n\n\
+                 File: {}\nExpected SHA-256: {expected}\nActual SHA-256:   {actual}",
+                path.display()
+            ));
+        }
     }
     Ok(client)
 }
@@ -1154,9 +1250,10 @@ fn host_worker(
     lan_ip: String,
     ports: Ports,
     persist: bool,
+    launch_client: bool,
     shared: Arc<HostShared>,
 ) {
-    let result = host_worker_inner(&root, &lan_ip, ports, persist, &shared);
+    let result = host_worker_inner(&root, &lan_ip, ports, persist, launch_client, &shared);
     if let Err(err) = &result {
         log_line(&root, &format!("hosting error: {err}"));
     }
@@ -1168,6 +1265,7 @@ fn host_worker_inner(
     lan_ip: &str,
     ports: Ports,
     persist: bool,
+    launch_client: bool,
     shared: &Arc<HostShared>,
 ) -> Result<(), String> {
     let client = ensure_client(root)?;
@@ -1189,6 +1287,9 @@ fn host_worker_inner(
         .open(&log_path)
         .map_err(|e| format!("open {}: {e}", log_path.display()))?;
     let log_file = Arc::new(Mutex::new(logfile));
+
+    let joiner_ini = data_dir.join("DUEL.JOINER.INI");
+    crate::ini::write_duel_ini_to(root, &joiner_ini, lan_ip, &ports)?;
 
     let base = base_status(lan_ip, &ports, persist);
     shared.push(HostEvent::Status(format!(
@@ -1214,7 +1315,9 @@ fn host_worker_inner(
         .arg(lan_ip)
         .arg("--with-patch")
         .arg("--game-dir")
-        .arg(client.as_os_str());
+        .arg(client.as_os_str())
+        .arg("--patch-duel-ini")
+        .arg(&joiner_ini);
     if persist {
         cmd.arg("--db-url").arg(data_dir.join("dal.sqlite"));
     }
@@ -1227,7 +1330,7 @@ fn host_worker_inner(
     log_line(
         root,
         &format!(
-            "hosting: lan_ip={lan_ip} persist={persist} ports={}/{}/{}/{}",
+            "hosting: lan_ip={lan_ip} persist={persist} launch_client={launch_client} ports={}/{}/{}/{}",
             ports.login, ports.world, ports.game, ports.patch
         ),
     );
@@ -1276,32 +1379,52 @@ fn host_worker_inner(
 
     log_line(root, "local servers ready");
     shared.push(HostEvent::Ready);
-    shared.push(HostEvent::Status(format!(
-        "{base}\r\nServers ready — launching game client..."
-    )));
 
-    let mut ccmd = Command::new(client.join("DAL.exe"));
-    ccmd.current_dir(&client)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = ccmd
-        .spawn()
-        .map_err(|e| format!("failed to start DAL.exe: {e}"))?;
-    job.assign(child.as_raw_handle())?;
-    log_line(root, &format!("started DAL.exe (pid {})", child.id()));
-    shared.push(HostEvent::Status(format!(
-        "{base}\r\nGame client running. Use Open dalctl Console for admin commands."
-    )));
+    if launch_client {
+        shared.push(HostEvent::Status(format!(
+            "{base}\r\nServers ready — launching game client..."
+        )));
 
-    let stopped_by_user = track_client_chain(&job, &shared.stop, root);
-    if stopped_by_user {
-        shared.push(HostEvent::Status("Stopping local servers...".into()));
-        log_line(root, "hosting stop requested");
+        let mut ccmd = Command::new(client.join("DAL.exe"));
+        ccmd.current_dir(&client)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = ccmd
+            .spawn()
+            .map_err(|e| format!("failed to start DAL.exe: {e}"))?;
+        job.assign(child.as_raw_handle())?;
+        log_line(root, &format!("started DAL.exe (pid {})", child.id()));
+        shared.push(HostEvent::Status(format!(
+            "{base}\r\nGame client running. Use Open dalctl Console for admin commands."
+        )));
+
+        let stopped_by_user = track_client_chain(&job, &shared.stop, root);
+        if stopped_by_user {
+            shared.push(HostEvent::Status("Stopping local servers...".into()));
+            log_line(root, "hosting stop requested");
+        } else {
+            shared.push(HostEvent::Status(format!(
+                "{base}\r\nGame exited — stopping servers..."
+            )));
+        }
     } else {
         shared.push(HostEvent::Status(format!(
-            "{base}\r\nGame exited — stopping servers..."
+            "{base}\r\nServers ready — hosting without launching the game client. Close to stop."
         )));
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                shared.push(HostEvent::Status("Stopping local servers...".into()));
+                log_line(root, "hosting stop requested");
+                break;
+            }
+            if let Ok(Some(status)) = dalctl_child.try_wait() {
+                return Err(format!(
+                    "local server supervisor exited unexpectedly ({status}); see logs/server.log"
+                ));
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
     }
 
     graceful_shutdown_servers();
@@ -1523,11 +1646,97 @@ impl Drop for Job {
 // ---------------------------------------------------------------------------
 // Firewall helper (elevated subprocess: `<launcher> --firewall-helper <root>`)
 
+fn normalise_firewall_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn is_legacy_windows() -> bool {
+    unsafe {
+        let mut info: OSVERSIONINFOW = std::mem::zeroed();
+        info.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+        if GetVersionExW(&mut info) != 0 {
+            info.dwMajorVersion < 6
+        } else {
+            false
+        }
+    }
+}
+
+fn netsh_output_clean(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .replace('\0', "")
+        .replace(['\r', '\n'], " | ")
+        .trim_matches('|')
+        .trim()
+        .to_string()
+}
+
+fn run_netsh(args: &str, root: &Path) -> Result<(), String> {
+    log_line(root, &format!("firewall: netsh {args}"));
+    let output = Command::new("netsh")
+        .raw_arg(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run netsh: {e}"))?;
+    let mut text = netsh_output_clean(&output.stdout);
+    let err_text = netsh_output_clean(&output.stderr);
+    if !err_text.is_empty() {
+        if !text.is_empty() {
+            text.push_str(" | ");
+        }
+        text.push_str(&err_text);
+    }
+    if !text.is_empty() {
+        log_line(root, &format!("firewall: netsh output: {text}"));
+    }
+    if output.status.success() {
+        Ok(())
+    } else {
+        let detail = if text.is_empty() {
+            String::new()
+        } else {
+            format!(": {text}")
+        };
+        Err(format!("netsh exited with {}{detail}", output.status))
+    }
+}
+
 pub fn firewall_helper(root: &Path) -> i32 {
+    let log_path = root.join("logs");
+    let _ = fs::create_dir_all(&log_path);
+    let error_file = log_path.join("firewall-error.txt");
+    let fail_early = |msg: String| -> i32 {
+        log_line(root, &format!("firewall helper failed: {msg}"));
+        let _ = fs::write(&error_file, &msg);
+        1
+    };
+
     let server_dir = root.join("server");
     if !server_dir.is_dir() {
-        return 1;
+        return fail_early(format!("missing server directory {}", server_dir.display()));
     }
+    if unsafe { IsUserAnAdmin() } == 0 {
+        return fail_early(
+            "firewall helper is not running with administrator privileges".to_string(),
+        );
+    }
+
+    let legacy = is_legacy_windows();
+    log_line(
+        root,
+        &format!(
+            "firewall helper: legacy_windows={legacy} server_dir={}",
+            server_dir.display()
+        ),
+    );
     let candidates = [
         "patch_server.exe",
         "dal_all.exe",
@@ -1535,44 +1744,55 @@ pub fn firewall_helper(root: &Path) -> i32 {
         "world_server.exe",
         "game_server.exe",
     ];
-    let mut failures = 0;
+    let mut failures: Vec<String> = Vec::new();
     for exe in candidates {
         let exe_path = server_dir.join(exe);
         if !exe_path.is_file() {
             continue;
         }
+        let program = normalise_firewall_path(&exe_path);
         let rule = format!("DAL Restored - {exe}");
-        let delete_line = format!("advfirewall firewall delete rule name=\"{rule}\"");
-        let _ = run_netsh(&delete_line);
-        let add_line = format!(
-            "advfirewall firewall add rule name=\"{rule}\" dir=in action=allow program=\"{}\" enable=yes profile=private,domain",
-            exe_path.display()
-        );
-        if let Err(err) = run_netsh(&add_line) {
-            log_line(root, &format!("firewall add failed for {exe}: {err}"));
-            failures += 1;
+        if legacy {
+            let delete_line = format!("firewall delete allowedprogram program=\"{program}\"");
+            if let Err(err) = run_netsh(&delete_line, root) {
+                log_line(root, &format!("firewall delete note for {exe}: {err}"));
+            }
+            let add_line = format!(
+                "firewall add allowedprogram program=\"{program}\" name=\"{rule}\" mode=ENABLE scope=SUBNET"
+            );
+            if let Err(err) = run_netsh(&add_line, root) {
+                log_line(root, &format!("firewall add failed for {exe}: {err}"));
+                failures.push(format!("{exe}: {err}"));
+            }
+        } else {
+            let delete_line = format!("advfirewall firewall delete rule name=\"{rule}\"");
+            if let Err(err) = run_netsh(&delete_line, root) {
+                log_line(root, &format!("firewall delete note for {exe}: {err}"));
+            }
+            let add_line = format!(
+                "advfirewall firewall add rule name=\"{rule}\" dir=in action=allow program=\"{program}\" enable=yes profile=private,domain"
+            );
+            if let Err(err) = run_netsh(&add_line, root) {
+                log_line(root, &format!("firewall add failed for {exe}: {err}"));
+                failures.push(format!("{exe}: {err}"));
+            }
         }
     }
-    if failures == 0 {
+    if failures.is_empty() {
+        let _ = fs::remove_file(&error_file);
+        log_line(root, "firewall helper: all rules added");
         0
     } else {
+        let summary = failures.join("\n");
+        let _ = fs::write(&error_file, &summary);
+        log_line(
+            root,
+            &format!(
+                "firewall helper: {} rule(s) failed: {summary}",
+                failures.len()
+            ),
+        );
         1
-    }
-}
-
-fn run_netsh(line: &str) -> Result<(), String> {
-    let status = Command::new("netsh")
-        .raw_arg(line)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("failed to run netsh: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("netsh exited with {status}"))
     }
 }
 
@@ -1582,6 +1802,9 @@ fn run_firewall_elevated(root: &Path) -> Result<(), String> {
     let verb_w = wide("runas");
     let params = format!("--firewall-helper \"{}\"", root.display());
     let params_w = wide(&params);
+    let error_file = root.join("logs").join("firewall-error.txt");
+    let _ = fs::remove_file(&error_file);
+    let _ = fs::create_dir_all(root.join("logs"));
 
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -1593,6 +1816,11 @@ fn run_firewall_elevated(root: &Path) -> Result<(), String> {
         info.nShow = SW_HIDE as i32;
         if ShellExecuteExW(&mut info) == 0 {
             let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(1223) {
+                return Err(
+                    "firewall rule update cancelled (administrator approval was declined).".into(),
+                );
+            }
             return Err(format!(
                 "could not run the firewall helper (administrator approval is required): {err}"
             ));
@@ -1607,7 +1835,15 @@ fn run_firewall_elevated(root: &Path) -> Result<(), String> {
         if code == 0 {
             Ok(())
         } else {
-            Err("firewall helper failed to add one or more rules".into())
+            let detail = fs::read_to_string(&error_file).unwrap_or_default();
+            let detail = detail.trim();
+            if detail.is_empty() {
+                Err("firewall helper failed to add one or more rules.\n\nSee logs\\launcher.log for the netsh output.".into())
+            } else {
+                Err(format!(
+                    "firewall helper failed to add one or more rules:\n\n{detail}\n\nSee logs\\launcher.log for the full netsh output."
+                ))
+            }
         }
     }
 }

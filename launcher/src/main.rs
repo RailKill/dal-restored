@@ -7,13 +7,29 @@ mod ini;
 #[cfg(windows)]
 mod windows;
 
+use sha2::{Digest, Sha256};
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static CONSOLE_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Expected SHA-256 of the patched client binaries shipped by xtask.
+pub const EXPECTED_DAL_RUN_SHA: &str =
+    "bf94a8ab71e21e48e3fbf6213f6802788b601060619775ce4987326ecf405e8d";
+pub const EXPECTED_DAL_PATCH_SHA: &str =
+    "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
+pub const EXPECTED_DAL_EXE_SHA: &str =
+    "8a5d8c4567f34374930f280e20233dded09a2869a5ce26ba7d613a0c6b68b159";
+
+/// A selectable LAN IPv4 address with an adapter label for the host UI.
+#[derive(Clone, Debug)]
+pub struct LanCandidate {
+    pub ip: String,
+    pub label: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -121,15 +137,18 @@ pub fn resolve_ipv4(host: &str) -> Result<String, String> {
     Err(format!("{host} did not resolve to an IPv4 address"))
 }
 
-/// Best-effort detection of the primary LAN IPv4 address.
-pub fn detect_lan_ipv4() -> String {
+fn detect_route_fallback() -> Vec<LanCandidate> {
     for target in ["8.8.8.8:80", "192.168.1.1:80", "10.255.255.255:80"] {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
                     let ip = local.ip();
                     if !ip.is_loopback() && !ip.is_unspecified() {
-                        return ip.to_string();
+                        let ip = ip.to_string();
+                        return vec![LanCandidate {
+                            label: format!("Default route ({ip})"),
+                            ip,
+                        }];
                     }
                 }
             }
@@ -141,13 +160,183 @@ pub fn detect_lan_ipv4() -> String {
                 if let SocketAddr::V4(v4) = addr {
                     let ip = v4.ip();
                     if !ip.is_loopback() && !ip.is_unspecified() {
-                        return ip.to_string();
+                        let ip = ip.to_string();
+                        return vec![LanCandidate {
+                            label: format!("Host name ({ip})"),
+                            ip,
+                        }];
                     }
                 }
             }
         }
     }
-    "127.0.0.1".to_string()
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn detect_lan_candidates() -> Vec<LanCandidate> {
+    detect_route_fallback()
+}
+
+#[cfg(windows)]
+fn ipv4_adapter_candidates() -> Vec<LanCandidate> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersInfo, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
+        IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_INFO,
+    };
+
+    unsafe fn fixed_cstr(bytes: &[i8]) -> String {
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let raw: Vec<u8> = bytes[..len].iter().map(|&b| b as u8).collect();
+        String::from_utf8_lossy(&raw).trim().to_string()
+    }
+
+    unsafe {
+        let mut size: u32 = 0;
+        let first = GetAdaptersInfo(std::ptr::null_mut(), &mut size);
+        if first != 0 && size == 0 {
+            return Vec::new();
+        }
+        if size == 0 {
+            return Vec::new();
+        }
+        let words = (size as usize).div_ceil(4).max(1);
+        let mut buf: Vec<u32> = vec![0; words];
+        let mut size2 = (words * 4) as u32;
+        if GetAdaptersInfo(buf.as_mut_ptr() as *mut IP_ADAPTER_INFO, &mut size2) != 0 {
+            return Vec::new();
+        }
+
+        let mut scored: Vec<(i32, LanCandidate)> = Vec::new();
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_INFO;
+        while !ptr.is_null() {
+            let adapter = &*ptr;
+            let desc = fixed_cstr(&adapter.Description);
+            let name = fixed_cstr(&adapter.AdapterName);
+            let haystack = format!("{desc} {name}").to_ascii_lowercase();
+            let gateway = fixed_cstr(&adapter.GatewayList.IpAddress.String);
+            let has_gateway =
+                !gateway.is_empty() && gateway != "0.0.0.0" && gateway != "255.255.255.255";
+
+            let mut score: i32 = match adapter.Type {
+                IF_TYPE_ETHERNET_CSMACD => 60,
+                IF_TYPE_IEEE80211 => 55,
+                IF_TYPE_PPP => -45,
+                IF_TYPE_TUNNEL => -70,
+                IF_TYPE_SOFTWARE_LOOPBACK => -500,
+                _ => 0,
+            };
+            if has_gateway {
+                score += 25;
+            }
+            if haystack.contains("ethernet")
+                || haystack.contains("wi-fi")
+                || haystack.contains("wifi")
+                || haystack.contains("wireless")
+                || haystack.contains("wlan")
+            {
+                score += 20;
+            }
+            for keyword in [
+                "tap-",
+                "tap ",
+                "tun",
+                "wireguard",
+                "openvpn",
+                "eddie",
+                "wintun",
+                "vpn",
+                "hyper-v",
+                "vmware",
+                "virtualbox",
+                "vbox",
+                "wsl",
+                "vethernet",
+                "loopback",
+                "bluetooth",
+                "zerotier",
+                "tailscale",
+                "ppp",
+            ] {
+                if haystack.contains(keyword) {
+                    score -= 90;
+                    break;
+                }
+            }
+
+            let mut ip_node: *const windows_sys::Win32::NetworkManagement::IpHelper::IP_ADDR_STRING =
+                &adapter.IpAddressList;
+            while !ip_node.is_null() {
+                let ip_string = fixed_cstr(&(*ip_node).IpAddress.String);
+                if let Ok(ip) = ip_string.parse::<Ipv4Addr>() {
+                    let octets = ip.octets();
+                    let usable = !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                        && !(octets[0] == 169 && octets[1] == 254);
+                    if usable {
+                        let mut s = score;
+                        if ip.is_private() {
+                            s += 35;
+                            if octets[0] == 192 && octets[1] == 168 {
+                                s += 15;
+                            }
+                        } else {
+                            s += 5;
+                        }
+                        if desc.to_ascii_lowercase().contains("virtual")
+                            || desc.to_ascii_lowercase().contains("pseudo")
+                        {
+                            s -= 70;
+                        }
+                        let label = if desc.is_empty() {
+                            format!("Adapter ({ip})")
+                        } else {
+                            format!("{desc} ({ip})")
+                        };
+                        scored.push((
+                            s,
+                            LanCandidate {
+                                ip: ip.to_string(),
+                                label,
+                            },
+                        ));
+                    }
+                }
+                ip_node = (*ip_node).Next;
+            }
+            ptr = adapter.Next;
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.ip.cmp(&b.1.ip)));
+        scored.into_iter().map(|(_, c)| c).collect()
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_lan_candidates() -> Vec<LanCandidate> {
+    let candidates = ipv4_adapter_candidates();
+    if candidates.is_empty() {
+        detect_route_fallback()
+    } else {
+        candidates
+    }
+}
+
+/// Best-effort detection of the primary LAN IPv4 address.
+pub fn detect_lan_ipv4() -> String {
+    detect_lan_candidates()
+        .first()
+        .map(|c| c.ip.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let data =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let digest = Sha256::digest(&data);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn log_line(root: &Path, msg: &str) {

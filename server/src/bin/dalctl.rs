@@ -105,6 +105,9 @@ struct UpArgs {
     patch_port: u16,
     #[arg(long)]
     game_dir: Option<PathBuf>,
+    /// Joiner-facing DUEL.INI for patch_server (host LAN IP + ports).
+    #[arg(long)]
+    patch_duel_ini: Option<PathBuf>,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -499,14 +502,19 @@ fn run_up(args: UpArgs) -> io::Result<()> {
                 "--with-patch requires --game-dir",
             ));
         };
+        let mut patch_args = vec![
+            args.patch_port.to_string(),
+            "--game-dir".to_string(),
+            game_dir.display().to_string(),
+        ];
+        if let Some(duel_ini) = &args.patch_duel_ini {
+            patch_args.push("--duel-ini".to_string());
+            patch_args.push(duel_ini.display().to_string());
+        }
         spawn_server(
             "patch",
             "patch_server",
-            vec![
-                args.patch_port.to_string(),
-                "--game-dir".to_string(),
-                game_dir.display().to_string(),
-            ],
+            patch_args,
             tx.clone(),
             &mut children,
         )?;

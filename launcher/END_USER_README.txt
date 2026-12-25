@@ -11,10 +11,14 @@ Local / LAN
 -----------
 The Local launcher opens a dialog:
 
-  Host Local Server  Starts the servers on this PC and launches the game.
-                     The window then shows the hosting status and a live
-                     server log. Other players on your LAN join with your
-                     LAN IP (shown in the status line) and the same port
+  Host Local Server  Starts the servers on this PC. Choose the LAN adapter
+                     or type the IPv4 address to advertise (a VPN adapter is
+                     deprioritised automatically), and leave "Launch game
+                     client on this PC" checked to also start the game, or
+                     uncheck it to host for others without entering the
+                     game. The window then shows the hosting status and a
+                     live server log. Other players on your LAN join with
+                     your LAN IP (shown in the status line) and the same port
                      values.
   Join LAN Server    Enter the host's IPv4 address or hostname and click
                      Join LAN Server. No local servers are started.
@@ -28,8 +32,9 @@ stop and the host/join form returns.
 Only one DAL_Restored_Local.exe can run at a time on a Windows session.
 
 Use "Allow LAN Through Firewall" once on the host PC so other LAN machines
-can reach the server ports (Windows will ask for administrator approval).
-Logs are saved under logs\ (launcher.log and server.log).
+can reach the server ports (Windows will ask for administrator approval;
+Windows XP fallback uses the legacy firewall command). Logs are saved under
+logs\ (launcher.log and server.log; netsh output is logged there too).
 
 "Save progress on this PC" enables SQLite persistence (default is in-memory:
 PERSIST=0). Advanced ports can be changed for all four services.
@@ -44,7 +49,9 @@ Edit launcher.toml next to the launcher and set [online] host to the server
 hostname (or IPv4 address). Then run DAL_Restored_Online.exe.
 
 All players joining a LAN host should use the same release package
-version, so the launcher's DALPatch.run / DAL.exe verification matches.
+version. The launcher verifies client\DAL.exe, DALPatch.run and DAL.run
+against the release hashes and reports a clear error if the client folder
+is from a different/older package.
 
 Files
 -----

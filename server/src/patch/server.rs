@@ -33,14 +33,25 @@ pub struct Args {
     /// Where to write the generated FILELIST.DAT debug copy.
     #[arg(long)]
     pub filelist: Option<PathBuf>,
+
+    /// Joiner-facing DUEL.INI to serve and hash into FILELIST.DAT instead of
+    /// game_dir/DUEL.INI (the host's local copy points at 127.0.0.1).
+    #[arg(long)]
+    pub duel_ini: Option<PathBuf>,
 }
 
 /// Serve one request.
-fn handle(request: &Request, game_dir: &Path, filelist: &Path) -> Response {
+fn handle(
+    request: &Request,
+    peer: SocketAddr,
+    game_dir: &Path,
+    filelist: &Path,
+    duel_ini: Option<&Path>,
+) -> Response {
     let base = request.base_name();
     log::log(&format!(
-        "[req] {} {}  -> base='{base}'",
-        request.method, request.target
+        "[req] {} {} from {}  -> base='{base}'",
+        request.method, request.target, peer
     ));
 
     if base == "PATCHSTOP.TXT" {
@@ -52,7 +63,28 @@ fn handle(request: &Request, game_dir: &Path, filelist: &Path) -> Response {
     }
 
     if base == "FILELIST.DAT" {
-        return serve_filelist(game_dir, filelist);
+        return serve_filelist(game_dir, filelist, duel_ini);
+    }
+
+    if base == "DUEL.INI" {
+        if let Some(path) = duel_ini {
+            return match fs::read(path) {
+                Ok(body) => {
+                    log::log(&format!(
+                        "[req] serving joiner DUEL.INI: {}",
+                        path.display()
+                    ));
+                    Response::ok("text/plain", body)
+                }
+                Err(err) => {
+                    log::log(&format!(
+                        "[req] !! cannot read joiner DUEL.INI {}: {err}",
+                        path.display()
+                    ));
+                    Response::not_found("DUEL.INI")
+                }
+            };
+        }
     }
 
     // Fallback: serve a real local file so any follow-up download
@@ -78,8 +110,8 @@ fn handle(request: &Request, game_dir: &Path, filelist: &Path) -> Response {
 /// go stale immediately after an upgrade or configuration change. Re-hashing
 /// the three verified files is cheap; the generated copy is still written to
 /// `filelist` for debugging/inspection.
-fn serve_filelist(game_dir: &Path, filelist: &Path) -> Response {
-    match filelist::build(game_dir) {
+fn serve_filelist(game_dir: &Path, filelist: &Path, duel_ini: Option<&Path>) -> Response {
+    match filelist::build_with_duel_ini(game_dir, duel_ini) {
         Ok(body) => {
             if let Err(err) = fs::write(filelist, &body) {
                 log::log(&format!("[req] !! cannot write FILELIST.DAT: {err}"));
@@ -93,12 +125,18 @@ fn serve_filelist(game_dir: &Path, filelist: &Path) -> Response {
     }
 }
 
-fn on_connection(stream: TcpStream, _addr: SocketAddr, game_dir: &Path, filelist: &Path) {
+fn on_connection(
+    stream: TcpStream,
+    addr: SocketAddr,
+    game_dir: &Path,
+    filelist: &Path,
+    duel_ini: Option<&Path>,
+) {
     let mut stream = stream;
     match http::read_request(&mut stream) {
         Ok(Some(request)) => {
             // The launcher uses GET and HEAD interchangeably; both get the body.
-            let response = handle(&request, game_dir, filelist);
+            let response = handle(&request, addr, game_dir, filelist, duel_ini);
             if let Err(err) = http::write_response(&mut stream, &response) {
                 log::log(&format!("[req] write failed: {err}"));
             }
@@ -112,7 +150,7 @@ fn on_connection(stream: TcpStream, _addr: SocketAddr, game_dir: &Path, filelist
 /// Write the generated FILELIST.DAT next to the binary and log the MD5s the
 /// launcher will compare against, exactly like the Python mock's startup.
 fn write_debug_filelist(args: &Args) -> io::Result<()> {
-    let data = filelist::build(&args.game_dir)?;
+    let data = filelist::build_with_duel_ini(&args.game_dir, args.duel_ini.as_deref())?;
     let path = args
         .filelist
         .clone()
@@ -124,7 +162,10 @@ fn write_debug_filelist(args: &Args) -> io::Result<()> {
         data.len()
     ));
     for file_name in VERIFY_FILES {
-        let path = args.game_dir.join(file_name);
+        let path = match (file_name, args.duel_ini.as_deref()) {
+            ("DUEL.INI", Some(override_path)) => override_path.to_path_buf(),
+            _ => args.game_dir.join(file_name),
+        };
         match filelist::md5_file(&path) {
             Ok(digest) => {
                 let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -146,8 +187,9 @@ pub fn run(args: Args) -> io::Result<()> {
             .clone()
             .unwrap_or_else(|| PathBuf::from("FILELIST.DAT")),
     );
+    let duel_ini = Arc::new(args.duel_ini);
     let handler: net::listener::ConnectionHandler = Arc::new(move |stream, addr| {
-        on_connection(stream, addr, &game_dir, &filelist);
+        on_connection(stream, addr, &game_dir, &filelist, duel_ini.as_deref());
     });
     net::listener::accept_loop(listener, "PATCH", handler)
 }

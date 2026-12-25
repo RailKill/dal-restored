@@ -411,6 +411,7 @@ name = "dal-launcher"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "sha2 0.10.9",
  "toml",
  "windows-sys 0.101.0",
 ]
