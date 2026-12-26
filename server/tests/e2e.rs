@@ -14,7 +14,7 @@ use dal_servers::protocol::{
     OP_ROOM_ROSTER, OP_ROOM_JOIN_REQ, OP_ROOM_JOIN_RES, OP_ROOM_LIST_REQ,
     OP_WAITING_ROOM_LIST, OP_TIME_LIMIT_REQ, OP_TIME_LIMIT_RES, OP_GAME_START_REQ,
     OP_GAME_START_RES, OP_MAP_SELECT_REQ, OP_MAP_SELECT_RES, OP_CHANGE_TEAM_REQ,
-    OP_CHANGE_TEAM_RES,
+    OP_CHANGE_TEAM_RES, OP_MODIFY_ROOM_REQ, OP_MODIFY_ROOM_RES, OP_SLOT_STATE,
 };
 
 fn free_port() -> u16 {
@@ -246,6 +246,95 @@ fn e2e_persist0_login_world_characters_and_real_room() {
     assert!(text.contains("Real Room"));
 }
 
+
+#[test]
+fn e2e_pvp_team_switch_to_pvm_six_player_map_compacts_host() {
+    let login_port = free_port();
+    let world_port = free_port();
+    let game_port = free_port();
+    let exe = env!("CARGO_BIN_EXE_dal_all");
+    let child = Command::new(exe)
+        .args([
+            "--persist",
+            "0",
+            "--login-port",
+            &login_port.to_string(),
+            "--world-port",
+            &world_port.to_string(),
+            "--game-port",
+            &game_port.to_string(),
+            "--admin-login-port",
+            "0",
+            "--admin-world-port",
+            "0",
+            "--admin-game-port",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dal_all");
+    let _guard = KillOnDrop(child);
+    thread::sleep(Duration::from_millis(300));
+
+    let token = login(login_port, "host", "x");
+    let _world = world_connect(world_port, "host", &token);
+    let mut game = game_connect(game_port, "host", &token);
+    game_join_lobby(&mut game, "host", "host");
+
+    let room_index = game_create_room(&mut game, "Switch Room", 0);
+    assert_eq!(room_index, 0);
+
+    // Switch to the opposite (second) team in PVP, putting the host at slot 6.
+    write_packet(&mut game, OP_CHANGE_TEAM_REQ, &1u16.to_le_bytes()).unwrap();
+    let ack = read_until(&mut game, OP_CHANGE_TEAM_RES).unwrap();
+    assert_eq!(&ack.payload[..2], &[1, 0]);
+    let roster = read_until(&mut game, OP_ROOM_ROSTER).unwrap();
+    assert_eq!(roster.payload[0x3D + 6 * 5], 2);
+    assert_eq!(roster.payload[0x3D + 0 * 5], 0);
+
+    // Modify the waiting room to PVM. Default PVM map 5 still has 12 slots,
+    // so the host remains in second-team slot 6.
+    let mut modify = vec![0u8; 58];
+    modify[0x38] = 1; // PVM
+    write_packet(&mut game, OP_MODIFY_ROOM_REQ, &modify).unwrap();
+    let modify_res = read_until(&mut game, OP_MODIFY_ROOM_RES).unwrap();
+    assert_eq!(&modify_res.payload[..2], &[1, 0]);
+    let modify_map = read_until(&mut game, OP_MAP_SELECT_RES).unwrap();
+    assert_eq!(&modify_map.payload[..4], &[1, 0, 5, 0]);
+    let modify_roster = read_until(&mut game, OP_ROOM_ROSTER).unwrap();
+    assert_eq!(modify_roster.payload[0x34], 1); // PVM
+    assert_eq!(modify_roster.payload[0x38], 12);
+    let _ = read_until(&mut game, OP_SLOT_STATE).unwrap();
+
+    // Select Road to the Kingdom (map 7, 6 players). The host must be moved
+    // into the visible first team and no occupied slot may remain >= 6.
+    write_packet(&mut game, OP_MAP_SELECT_REQ, &7u16.to_le_bytes()).unwrap();
+    let map_ack = read_until(&mut game, OP_MAP_SELECT_RES).unwrap();
+    assert_eq!(&map_ack.payload[..4], &[1, 0, 7, 0]);
+    let roster = read_until(&mut game, OP_ROOM_ROSTER).unwrap();
+    assert_eq!(roster.payload[0x34], 1);
+    assert_eq!(u16::from_le_bytes(roster.payload[0x35..0x37].try_into().unwrap()), 7);
+    assert_eq!(roster.payload[0x38], 6);
+    assert_eq!(roster.payload[0x3D], 2);
+    let record0 = 0x79;
+    assert_eq!(&roster.payload[record0 + 0x13..record0 + 0x13 + 4], b"host");
+    for slot in 1..6 {
+        assert_eq!(roster.payload[0x3D + slot * 5], 0);
+    }
+    for slot in 6..12 {
+        assert_eq!(roster.payload[0x3D + slot * 5], 1);
+    }
+    let state = read_until(&mut game, OP_SLOT_STATE).unwrap();
+    assert_eq!(state.payload[0], 2);
+    assert!(state.payload[5..30].iter().step_by(5).all(|&occ| occ == 0));
+    assert!(state.payload[30..].iter().step_by(5).all(|&occ| occ == 1));
+
+    // Starting on the six-player map now succeeds.
+    write_packet(&mut game, OP_GAME_START_REQ, &[0u8; 4]).unwrap();
+    let start = read_until(&mut game, OP_GAME_START_RES).unwrap();
+    assert_eq!(&start.payload[..4], &[1, 0, 7, 0]);
+}
 
 #[test]
 fn e2e_room_number_time_limit_and_random_map_defaults() {

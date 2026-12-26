@@ -371,6 +371,74 @@ impl Room {
         self.refresh_host();
     }
 
+    /// Reconcile members after a map change shrinks the player cap (for
+    /// example 12-player PVM maps -> 6-player Road to the Kingdom). Reopens
+    /// all visible first-team slots, moves hidden-slot members into free
+    /// visible slots, and kicks overflow while always keeping the host.
+    /// Returns the removed `(slot, member)` pairs so the caller can notify
+    /// the kicked clients.
+    fn fit_members_to_visible_slots(&mut self) -> Vec<(usize, MemberInfo)> {
+        let max = self.max_players();
+        let mut kicked = Vec::new();
+        for slot in 0..max {
+            self.closed[slot] = false;
+        }
+
+        // A room created in PVP can have its host on the second team (slot
+        // >= 6). Keep the host visible even when the first-team range is
+        // full by evicting the highest-slot non-host member.
+        if let Some(host) = self.host_client {
+            if let Some(host_slot) = self.slot_of(host) {
+                if host_slot >= max {
+                    let target = (0..max).find(|&slot| self.slots[slot].is_none());
+                    let target = target.or_else(|| {
+                        let evict_slot = (0..max).rev().find(|&slot| {
+                            self.slots[slot]
+                                .as_ref()
+                                .is_some_and(|member| member.client_id != host)
+                        })?;
+                        let evicted = self.slots[evict_slot].take().unwrap();
+                        self.ready[evict_slot] = 0;
+                        self.teams[evict_slot] = default_slot_team(evict_slot, &self.info);
+                        kicked.push((evict_slot, evicted));
+                        Some(evict_slot)
+                    });
+                    if let Some(target) = target {
+                        let member = self.slots[host_slot].take().unwrap();
+                        let was_ready = self.ready[host_slot];
+                        self.ready[host_slot] = 0;
+                        self.teams[host_slot] = default_slot_team(host_slot, &self.info);
+                        self.slots[target] = Some(member);
+                        self.ready[target] = was_ready;
+                        self.teams[target] = default_slot_team(target, &self.info);
+                    }
+                }
+            }
+        }
+
+        // Pack remaining hidden-slot members into free first-team slots in
+        // ascending slot order; once all visible slots are filled, kick the
+        // rest.
+        for old_slot in max..payload::ROSTER_SLOTS {
+            let Some(member) = self.slots[old_slot].take() else {
+                continue;
+            };
+            let was_ready = self.ready[old_slot];
+            self.ready[old_slot] = 0;
+            self.teams[old_slot] = default_slot_team(old_slot, &self.info);
+            let free = (0..max).find(|&slot| self.slots[slot].is_none());
+            if let Some(new_slot) = free {
+                self.slots[new_slot] = Some(member);
+                self.ready[new_slot] = was_ready;
+                self.teams[new_slot] = default_slot_team(new_slot, &self.info);
+            } else {
+                kicked.push((old_slot, member));
+            }
+        }
+        self.refresh_host();
+        kicked
+    }
+
     fn is_solo_pvm(&self) -> bool {
         self.info.mode == 1 && self.occupied_slots().len() <= 1
     }
@@ -2556,19 +2624,53 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                             Err(2)
                         }
                         Some(room) => {
+                            let old_max = room.max_players();
                             room.info.map_id = requested_map_id;
                             apply_map_rules(&mut room.info, requested_map_id);
+                            let kicked = if room.max_players() < old_max {
+                                room.fit_members_to_visible_slots()
+                            } else {
+                                Vec::new()
+                            };
                             room.sync_teams();
-                            Ok(())
+                            Ok(kicked)
                         }
                     }
                 };
-                if let Err(reason) = check {
-                    session.send(OP_MAP_SELECT_RES, &[0, reason, 0, 0])?;
-                    continue;
-                }
+                let kicked = match check {
+                    Ok(kicked) => kicked,
+                    Err(reason) => {
+                        session.send(OP_MAP_SELECT_RES, &[0, reason, 0, 0])?;
+                        continue;
+                    }
+                };
                 session.send(OP_MAP_SELECT_RES, &payload::map_ack(requested_map_id))?;
+                if !kicked.is_empty() {
+                    log::log(&format!(
+                        "[game] >> map-select room={room_index} map={requested_map_id} kicked_slots={:?}",
+                        kicked.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
+                    ));
+                    for (kick_slot, member) in &kicked {
+                        let body = (*kick_slot as u16).to_le_bytes();
+                        // Notify remaining members (using the pre-change
+                        // roster nickname) and the kicked player so their
+                        // clients leave the room cleanly.
+                        broadcast_to_room(
+                            &session.state,
+                            room_index,
+                            OP_ROOM_PLAYER_BAN,
+                            &body,
+                            None,
+                        );
+                        if let Some(stream) = client_stream(&session.state, member.client_id) {
+                            let _ = send_shared(&stream, OP_ROOM_PLAYER_BAN, &body);
+                        }
+                    }
+                }
                 broadcast_room(&session.state, room_index, None);
+                if !kicked.is_empty() {
+                    refresh_room_lists(&session.state);
+                }
             }
             OP_GAME_START_REQ => {
                 session.reset_game_latches();
@@ -4112,6 +4214,27 @@ mod tests {
         }
     }
 
+    fn member(client_id: u64, name: &str) -> MemberInfo {
+        MemberInfo {
+            client_id,
+            character: CharacterRecord {
+                id: client_id as i64,
+                account_id: client_id as i64,
+                name: name.into(),
+                rank: 1,
+                rank_point: 0,
+                win: 0,
+                loss: 0,
+                dishonor_time: 0,
+                dishonor_point: 0,
+                cra: 30000,
+                cash: 0,
+                guild_name: String::new(),
+                created_at: 0,
+            },
+        }
+    }
+
     #[test]
     fn rank_locks_treat_zero_and_invalid_ranges_as_unrestricted() {
         assert!(rank_allowed(0, 0, 1));
@@ -4587,6 +4710,86 @@ mod tests {
         room.reset_teams_to_defaults();
         assert_eq!(room.teams[s0], 0);
         assert_eq!(room.teams[s1], 0);
+    }
+
+    #[test]
+    fn shrinking_to_six_player_map_packs_first_team_and_keeps_host() {
+        let mut info = payload::RoomInfo::new("PVP");
+        info.mode = 0;
+        info.map_id = 2;
+        apply_map_rules(&mut info, 2);
+        let mut room = Room::new(info);
+        room.slots[0] = Some(member(10, "Slot0"));
+        room.slots[1] = Some(member(11, "Slot1"));
+        room.closed[2] = true;
+        room.slots[6] = Some(member(1, "Host"));
+        room.slots[7] = Some(member(12, "Slot7"));
+        room.slots[8] = Some(member(13, "Slot8"));
+        room.slots[9] = Some(member(14, "Slot9"));
+        room.slots[10] = Some(member(15, "Slot10"));
+        room.host_client = Some(1);
+        room.refresh_host();
+
+        room.info.mode = 1;
+        room.info.map_id = 7;
+        apply_map_rules(&mut room.info, 7);
+        let kicked = room.fit_members_to_visible_slots();
+        room.sync_teams();
+
+        // Six visible slots hold Slot0, Slot1, the moved host, and three
+        // moved second-team players; the remaining player is kicked.
+        assert_eq!(kicked.len(), 1);
+        assert_eq!(kicked[0].0, 10);
+        assert_eq!(kicked[0].1.character.name, "Slot10");
+        assert_eq!(room.member_count(), 6);
+        assert_eq!(room.host_client, Some(1));
+        assert_eq!(room.slot_of(1), Some(2));
+        assert_eq!(room.info.host_slot, 2);
+        assert!(room.closed[..6].iter().all(|&closed| !closed));
+        assert!(room.slots[..6].iter().all(|slot| slot.is_some()));
+        assert!(room.slots[6..].iter().all(|slot| slot.is_none()));
+        assert!(room.teams[..6].iter().all(|&team| team == 1));
+
+        let (roster, state) = room.build_payloads();
+        assert_eq!(roster[0x38], 6);
+        for index in 0..payload::ROSTER_SLOTS {
+            assert_eq!(state[index * 5], if index < 6 { 2 } else { 1 });
+        }
+        let host_record = 0x79 + 2 * 0x47;
+        assert_eq!(&roster[host_record + 0x13..host_record + 0x13 + 4], b"Host");
+    }
+
+    #[test]
+    fn shrinking_keeps_host_when_first_team_is_full() {
+        let mut info = payload::RoomInfo::new("PVP");
+        info.mode = 0;
+        info.map_id = 2;
+        apply_map_rules(&mut info, 2);
+        let mut room = Room::new(info);
+        for slot in 0..6 {
+            room.slots[slot] = Some(member(10 + slot as u64, &format!("Guest{slot}")));
+        }
+        room.slots[6] = Some(member(1, "Host"));
+        room.slots[7] = Some(member(20, "Extra"));
+        room.host_client = Some(1);
+        room.refresh_host();
+
+        room.info.mode = 1;
+        room.info.map_id = 7;
+        apply_map_rules(&mut room.info, 7);
+        let kicked = room.fit_members_to_visible_slots();
+        room.sync_teams();
+
+        assert_eq!(room.member_count(), 6);
+        assert_eq!(room.host_client, Some(1));
+        assert_eq!(room.slot_of(1), Some(5));
+        assert!(room.slots[..6].iter().all(|slot| slot.is_some()));
+        assert!(room.slots[6..].iter().all(|slot| slot.is_none()));
+        assert_eq!(kicked.len(), 2);
+        assert_eq!(kicked[0].0, 5);
+        assert_eq!(kicked[0].1.character.name, "Guest5");
+        assert_eq!(kicked[1].0, 7);
+        assert_eq!(kicked[1].1.character.name, "Extra");
     }
 
     #[test]
