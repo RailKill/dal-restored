@@ -18,6 +18,15 @@ use crate::domain::{Account, CharacterRecord, Session, SessionStage};
 
 pub type StoreResult<T> = Result<T, String>;
 
+/// Login rate-limit/ban state for a username.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoginBlock {
+    /// Unix timestamp when the block expires (0 = not banned).
+    pub banned_until: i64,
+    pub failed_attempts: u32,
+    pub last_failed_at: i64,
+}
+
 /// Repository interface for accounts, sessions, characters and matches.
 pub trait Storage: Send + Sync {
     fn backend_name(&self) -> String;
@@ -49,10 +58,16 @@ pub trait Storage: Send + Sync {
     fn revoke_sessions_for_account(&self, account_id: i64) -> StoreResult<()>;
     fn purge_expired_sessions(&self, now: i64) -> StoreResult<()>;
 
+    // --- login blocks / failed attempts ----------------------------------
+    fn get_login_block(&self, username: &str) -> StoreResult<Option<LoginBlock>>;
+    fn set_login_block(&self, username: &str, block: LoginBlock) -> StoreResult<()>;
+    fn clear_login_block(&self, username: &str) -> StoreResult<bool>;
+
     // --- characters -------------------------------------------------------
     fn list_characters(&self, account_id: i64) -> StoreResult<Vec<CharacterRecord>>;
     fn get_character(&self, account_id: i64, name: &str) -> StoreResult<Option<CharacterRecord>>;
     fn create_character(&self, account_id: i64, name: &str) -> StoreResult<CharacterRecord>;
+    fn character_name_exists(&self, name: &str) -> StoreResult<bool>;
     fn delete_character(&self, account_id: i64, name: &str) -> StoreResult<bool>;
     fn set_cra(&self, account_id: i64, character: Option<&str>, cra: u64) -> StoreResult<u64>;
     fn set_rank(&self, account_id: i64, character: Option<&str>, rank: u8) -> StoreResult<u64>;

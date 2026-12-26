@@ -237,6 +237,91 @@ fn require_file(path: &Path, what: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn patch_exe_icon(exe: &Path, ico: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW,
+    };
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let data = fs::read(ico).map_err(|e| format!("read icon {}: {e}", ico.display()))?;
+    if data.len() < 6 {
+        return Err(format!("invalid icon {}", ico.display()));
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    if count == 0 || data.len() < 6 + count * 16 {
+        return Err(format!("invalid icon directory {}", ico.display()));
+    }
+    let exe_w = wide(exe);
+    let handle: HANDLE = unsafe { BeginUpdateResourceW(exe_w.as_ptr(), 0) };
+    if handle.is_null() {
+        return Err(format!(
+            "BeginUpdateResourceW failed for {}: {}",
+            exe.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut ok = true;
+    let mut group = Vec::with_capacity(6 + count * 14);
+    group.extend_from_slice(&0u16.to_le_bytes());
+    group.extend_from_slice(&1u16.to_le_bytes());
+    group.extend_from_slice(&(count as u16).to_le_bytes());
+    for index in 0..count {
+        let base = 6 + index * 16;
+        let entry = &data[base..base + 16];
+        let bytes = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        if offset + bytes > data.len() {
+            ok = false;
+            break;
+        }
+        let id = (index + 1) as u16;
+        let image = &data[offset..offset + bytes];
+        let updated = unsafe {
+            UpdateResourceW(
+                handle,
+                3usize as *const u16,
+                id as usize as *const u16,
+                1033,
+                image.as_ptr() as *const std::ffi::c_void,
+                image.len() as u32,
+            )
+        };
+        if updated == 0 {
+            ok = false;
+            break;
+        }
+        group.extend_from_slice(&entry[0..12]);
+        group.extend_from_slice(&id.to_le_bytes());
+    }
+    if ok {
+        let updated = unsafe {
+            UpdateResourceW(
+                handle,
+                14usize as *const u16,
+                1usize as *const u16,
+                1033,
+                group.as_ptr() as *const std::ffi::c_void,
+                group.len() as u32,
+            )
+        };
+        ok = updated != 0;
+    }
+    let ended = unsafe { EndUpdateResourceW(handle, if ok { 0 } else { 1 }) };
+    if !ok || ended == 0 {
+        return Err(format!("failed to update icon resources on {}", exe.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn patch_exe_icon(_exe: &Path, _ico: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 fn launcher_exe_name() -> &'static str {
     "dal-launcher.exe"
 }
@@ -273,8 +358,34 @@ pub fn stage_client(
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
-    copy_or_link(&launcher_src, &out_dir.join("DAL_Restored_Local.exe"))?;
-    copy_or_link(&launcher_src, &out_dir.join("DAL_Restored_Online.exe"))?;
+    let local_exe = out_dir.join("DAL_Restored_Local.exe");
+    let online_exe = out_dir.join("DAL_Restored_Online.exe");
+    copy_file(&launcher_src, &local_exe)?;
+    copy_file(&launcher_src, &online_exe)?;
+    let icon_local = root.join("assets").join("images").join("icon_local.ico");
+    let icon_online = root.join("assets").join("images").join("icon_online.ico");
+    if icon_local.is_file() {
+        patch_exe_icon(&local_exe, &icon_local)?;
+    }
+    if icon_online.is_file() {
+        patch_exe_icon(&online_exe, &icon_online)?;
+    }
+
+    // Launcher branding assets (logo + icons), copied for the runtime UI.
+    let assets_out = out_dir.join("assets").join("images");
+    fs::create_dir_all(&assets_out).map_err(|e| format!("mkdir {}: {e}", assets_out.display()))?;
+    for name in [
+        "logo_alt.png",
+        "icon_local.png",
+        "icon_online.png",
+        "icon_local.ico",
+        "icon_online.ico",
+    ] {
+        let src = root.join("assets").join("images").join(name);
+        if src.is_file() {
+            copy_file(&src, &assets_out.join(name))?;
+        }
+    }
 
     let server_out = out_dir.join("server");
     fs::create_dir_all(&server_out).map_err(|e| format!("mkdir {}: {e}", server_out.display()))?;

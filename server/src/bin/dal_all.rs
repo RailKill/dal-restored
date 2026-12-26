@@ -69,7 +69,7 @@ fn main() {
         }
     };
     log::log(&format!(
-        "starting all-in-one (login={} world={} game={}, persist={}, backend={})",
+        "[all] starting all-in-one (login={} world={} game={}, persist={}, backend={})",
         args.login_port, args.world_port, args.game_port, args.persist, storage.backend_name()
     ));
 
@@ -88,6 +88,9 @@ fn main() {
         storage: storage_args.clone(),
         common: args.common.clone(),
         admin: admin(args.admin_login_port),
+        max_login_fails: 5,
+        login_fail_window_secs: 300,
+        login_fail_block_days: 1,
     };
     let world_args = world::server::Args {
         port: args.world_port,

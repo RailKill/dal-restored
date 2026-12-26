@@ -39,6 +39,21 @@ use crate::util::{addr_string, hex};
 pub const DEFAULT_PORT: u16 = 10001;
 /// Default admin port for the world service.
 pub const DEFAULT_ADMIN_PORT: u16 = 11001;
+
+// Opcode-3003/3004 failure reasons (client FUN_0041cf80 switch):
+// 4/8 -> MSG_NICKNAME_NO_NICK, 6 -> MSG_NICKNAME_DUF_NICK, 7 -> MSG_NICKNAME_FULL_NICK.
+const CHAR_FAIL_DATABASE: u8 = 1;
+const CHAR_FAIL_NO_NICK: u8 = 4;
+const CHAR_FAIL_DUP_NICK: u8 = 6;
+const CHAR_FAIL_FULL_NICK: u8 = 7;
+const CHAR_FAIL_NO_SUCH_NICK: u8 = 8;
+
+fn is_duplicate_character_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("unique")
+        || lower.contains("duplicate key")
+        || lower.contains("already exists")
+}
 /// How often the channel list is re-pushed while a client is connected.
 const CHANNEL_PUSH_INTERVAL: Duration = Duration::from_millis(1500);
 /// Gap between the 3025 init and the 3009 entry signal.
@@ -271,12 +286,46 @@ fn run_handshake(
                     continue;
                 };
                 let name = payload::extract_character_name(&packet.payload);
-                let char_result = if name.is_empty() {
-                    Err("empty character name".to_string())
+                let char_result: Result<CharacterRecord, u8> = if name.is_empty() {
+                    Err(CHAR_FAIL_NO_NICK)
                 } else if name.chars().count() > 28 {
-                    Err("character name too long".to_string())
+                    Err(CHAR_FAIL_NO_NICK)
                 } else {
-                    s.state.storage.create_character(s.account_id, &name)
+                    let existing = match s.state.storage.list_characters(s.account_id) {
+                        Ok(list) => list,
+                        Err(err) => {
+                            log::log(&format!(
+                                "[world] !! create-character list failed user={:?}: {err}",
+                                s.username
+                            ));
+                            return send_char_failure(s, OP_CHAR_CREATE_RES, CHAR_FAIL_DATABASE, &name, "storage error");
+                        }
+                    };
+                    if existing.len() >= 3 {
+                        Err(CHAR_FAIL_FULL_NICK)
+                    } else {
+                        match s.state.storage.character_name_exists(&name) {
+                            Ok(true) => Err(CHAR_FAIL_DUP_NICK),
+                            Ok(false) => match s.state.storage.create_character(s.account_id, &name) {
+                                Ok(character) => Ok(character),
+                                Err(err) if is_duplicate_character_error(&err) => Err(CHAR_FAIL_DUP_NICK),
+                                Err(err) => {
+                                    log::log(&format!(
+                                        "[world] !! create-character storage error user={:?} name={:?}: {err}",
+                                        s.username, name
+                                    ));
+                                    Err(CHAR_FAIL_DATABASE)
+                                }
+                            },
+                            Err(err) => {
+                                log::log(&format!(
+                                    "[world] !! create-character name lookup failed user={:?}: {err}",
+                                    s.username
+                                ));
+                                Err(CHAR_FAIL_DATABASE)
+                            }
+                        }
+                    }
                 };
                 match char_result {
                     Ok(character) => {
@@ -286,13 +335,14 @@ fn run_handshake(
                         ));
                         s.send(OP_CHAR_CREATE_RES, &[0x01, 0x00, 0x00, 0x00])?;
                     }
-                    Err(err) => {
-                        log::log(&format!(
-                            "[world] >> create-character failed user={:?} name={:?}: {err}",
-                            s.username, name
-                        ));
-                        // result=0, reason=1 (generic client error path).
-                        s.send(OP_CHAR_CREATE_RES, &[0x00, 0x01, 0x00, 0x00])?;
+                    Err(reason) => {
+                        let why = match reason {
+                            CHAR_FAIL_FULL_NICK => "character storage full (max 3)",
+                            CHAR_FAIL_DUP_NICK => "nickname already taken",
+                            CHAR_FAIL_NO_NICK => "invalid nickname",
+                            _ => "storage error",
+                        };
+                        send_char_failure(s, OP_CHAR_CREATE_RES, reason, &name, why)?;
                     }
                 }
             }
@@ -301,26 +351,28 @@ fn run_handshake(
                     continue;
                 };
                 let name = payload::extract_character_name(&packet.payload);
-                let deleted = if name.is_empty() {
-                    false
+                if name.is_empty() {
+                    send_char_failure(s, OP_CHAR_DELETE_RES, CHAR_FAIL_NO_SUCH_NICK, &name, "empty nickname")?;
                 } else {
-                    s.state
-                        .storage
-                        .delete_character(s.account_id, &name)
-                        .unwrap_or(false)
-                };
-                if deleted {
-                    log::log(&format!(
-                        "[world] >> delete-character user={:?} name={:?}",
-                        s.username, name
-                    ));
-                    s.send(OP_CHAR_DELETE_RES, &[0x01, 0x00, 0x00, 0x00])?;
-                } else {
-                    log::log(&format!(
-                        "[world] >> delete-character failed user={:?} name={:?}",
-                        s.username, name
-                    ));
-                    s.send(OP_CHAR_DELETE_RES, &[0x00, 0x01, 0x00, 0x00])?;
+                    match s.state.storage.delete_character(s.account_id, &name) {
+                        Ok(true) => {
+                            log::log(&format!(
+                                "[world] >> delete-character user={:?} name={:?}",
+                                s.username, name
+                            ));
+                            s.send(OP_CHAR_DELETE_RES, &[0x01, 0x00, 0x00, 0x00])?;
+                        }
+                        Ok(false) => {
+                            send_char_failure(s, OP_CHAR_DELETE_RES, CHAR_FAIL_NO_SUCH_NICK, &name, "character not found")?;
+                        }
+                        Err(err) => {
+                            log::log(&format!(
+                                "[world] !! delete-character storage error user={:?} name={:?}: {err}",
+                                s.username, name
+                            ));
+                            send_char_failure(s, OP_CHAR_DELETE_RES, CHAR_FAIL_DATABASE, &name, "storage error")?;
+                        }
+                    }
                 }
             }
             OP_ENTER_LOBBY_RES => log::log("[world]     (opcode 3009 echoed back by client?)"),
@@ -395,6 +447,20 @@ fn validate_session(
     session.stage = SessionStage::WorldOk;
     session.expires_at = expires;
     Ok(Some(session))
+}
+
+fn send_char_failure(
+    session: &mut Session,
+    opcode: u16,
+    reason: u8,
+    name: &str,
+    why: &str,
+) -> io::Result<()> {
+    log::log(&format!(
+        "[world] >> character op failed user={:?} name={:?} reason={} ({why})",
+        session.username, name, reason
+    ));
+    session.send(opcode, &[0x00, reason, 0x00, 0x00])
 }
 
 fn admin_handler(state: Arc<WorldState>) -> AdminHandler {
@@ -530,6 +596,20 @@ fn admin_handler(state: Arc<WorldState>) -> AdminHandler {
                 else {
                     return Err("account not found".into());
                 };
+                let existing = state
+                    .storage
+                    .list_characters(account.id)
+                    .map_err(|e| e.to_string())?;
+                if existing.len() >= 3 {
+                    return Err("character storage full (max 3)".into());
+                }
+                if state
+                    .storage
+                    .character_name_exists(name)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("character name already taken".into());
+                }
                 let character = state
                     .storage
                     .create_character(account.id, name)

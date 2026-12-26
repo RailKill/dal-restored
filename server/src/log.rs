@@ -47,8 +47,15 @@ pub fn debug_protocol_enabled() -> bool {
     DEBUG_PROTOCOL.load(Ordering::Relaxed)
 }
 
+#[derive(Clone, Debug)]
+pub struct ReplayLine {
+    pub seq: u64,
+    pub line: String,
+}
+
 struct LogBus {
-    ring: VecDeque<String>,
+    ring: VecDeque<ReplayLine>,
+    next_seq: u64,
     subscribers: Vec<Sender<String>>,
 }
 
@@ -57,6 +64,7 @@ fn bus() -> &'static Mutex<LogBus> {
     BUS.get_or_init(|| {
         Mutex::new(LogBus {
             ring: VecDeque::with_capacity(RING_CAPACITY),
+            next_seq: 0,
             subscribers: Vec::new(),
         })
     })
@@ -65,7 +73,7 @@ fn bus() -> &'static Mutex<LogBus> {
 /// Register a log subscriber and atomically snapshot the current run's buffered
 /// lines. Returning the snapshot while holding the same lock that late lines
 /// are appended under guarantees replay + live stream have no gap or duplicate.
-pub fn subscribe() -> (Vec<String>, Receiver<String>) {
+pub fn subscribe() -> (Vec<ReplayLine>, Receiver<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let snapshot = match bus().lock() {
         Ok(mut guard) => {
@@ -82,17 +90,28 @@ pub fn subscribe() -> (Vec<String>, Receiver<String>) {
 pub fn log(message: &str) {
     let timestamp = chrono::Local::now().format("%H:%M:%S%.3f");
     let line = format!("[{timestamp}] {message}");
-    {
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        let _ = writeln!(out, "{line}");
-    }
     if let Ok(mut guard) = bus().lock() {
+        // Serialize stdout and ring insertion under one lock so the replay
+        // sequence order matches exactly what the supervisor/UI sees on stdout.
+        {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            let _ = writeln!(out, "{line}");
+        }
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1);
         if guard.ring.len() >= RING_CAPACITY {
             guard.ring.pop_front();
         }
-        guard.ring.push_back(line.clone());
+        guard.ring.push_back(ReplayLine {
+            seq,
+            line: line.clone(),
+        });
         guard.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+    } else {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let _ = writeln!(out, "{line}");
     }
 }
 

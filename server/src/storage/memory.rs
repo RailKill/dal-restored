@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use crate::domain::{
     now_unix, Account, CharacterRecord, Session, SessionStage, DEFAULT_CRA, DEFAULT_RANK,
 };
-use crate::storage::{Storage, StoreResult};
+use crate::storage::{LoginBlock, Storage, StoreResult};
 
 #[derive(Default)]
 struct Data {
@@ -15,6 +15,7 @@ struct Data {
     characters: HashMap<i64, CharacterRecord>,
     characters_by_name: HashMap<String, i64>,
     sessions: HashMap<String, Session>,
+    login_blocks: HashMap<String, LoginBlock>,
     next_account_id: i64,
     next_character_id: i64,
 }
@@ -102,6 +103,7 @@ impl Storage for MemoryStore {
             data.characters_by_name.remove(&name);
         }
         data.characters.retain(|_, c| c.account_id != id);
+        data.login_blocks.remove(username);
         Ok(true)
     }
 
@@ -168,6 +170,19 @@ impl Storage for MemoryStore {
         Ok(())
     }
 
+    fn get_login_block(&self, username: &str) -> StoreResult<Option<LoginBlock>> {
+        Ok(self.lock().login_blocks.get(username).copied())
+    }
+
+    fn set_login_block(&self, username: &str, block: LoginBlock) -> StoreResult<()> {
+        self.lock().login_blocks.insert(username.to_string(), block);
+        Ok(())
+    }
+
+    fn clear_login_block(&self, username: &str) -> StoreResult<bool> {
+        Ok(self.lock().login_blocks.remove(username).is_some())
+    }
+
     fn list_characters(&self, account_id: i64) -> StoreResult<Vec<CharacterRecord>> {
         let data = self.lock();
         let mut list: Vec<CharacterRecord> = data
@@ -215,6 +230,10 @@ impl Storage for MemoryStore {
         data.characters.insert(id, character.clone());
         data.characters_by_name.insert(name.to_string(), id);
         Ok(character)
+    }
+
+    fn character_name_exists(&self, name: &str) -> StoreResult<bool> {
+        Ok(self.lock().characters_by_name.contains_key(name))
     }
 
     fn delete_character(&self, account_id: i64, name: &str) -> StoreResult<bool> {

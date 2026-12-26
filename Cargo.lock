@@ -1738,6 +1738,7 @@ version = "0.1.0"
 dependencies = [
  "md-5",
  "sha2 0.10.9",
+ "windows-sys 0.101.0",
  "zip",
 ]
 

@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{ArgAction, Args as ClapArgs, Parser, Subcommand};
 use crossterm::cursor::{self, MoveTo};
@@ -30,6 +30,7 @@ const DEFAULT_LOGIN_ADMIN: &str = "127.0.0.1:11000";
 const TUI_LOG_CAPACITY: usize = 10_000;
 const DEFAULT_WORLD_ADMIN: &str = "127.0.0.1:11001";
 const DEFAULT_GAME_ADMIN: &str = "127.0.0.1:11003";
+const DEFAULT_PATCH_ADMIN: &str = "127.0.0.1:11002";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -42,6 +43,7 @@ const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const BLUE: &str = "\x1b[34m";
 const MAGENTA: &str = "\x1b[35m";
+const WHITE: &str = "\x1b[37m";
 
 #[derive(Parser, Debug)]
 #[command(name = "dalctl", about = "DAL central admin TUI / supervisor")]
@@ -68,6 +70,8 @@ struct EndpointArgs {
     world: String,
     #[arg(long, env = "ADMIN_GAME", default_value = DEFAULT_GAME_ADMIN)]
     game: String,
+    #[arg(long, env = "ADMIN_PATCH", default_value = DEFAULT_PATCH_ADMIN)]
+    patch: String,
     #[arg(long, env = "ADMIN_TOKEN")]
     token: Option<String>,
 }
@@ -95,6 +99,8 @@ struct UpArgs {
     admin_world_port: u16,
     #[arg(long, default_value_t = 11003)]
     admin_game_port: u16,
+    #[arg(long, default_value_t = 11002)]
+    admin_patch_port: u16,
     #[arg(long, env = "ADMIN_TOKEN")]
     admin_token: Option<String>,
     /// IP advertised to clients for the world/game servers (1003/1004 payloads).
@@ -306,9 +312,82 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+#[derive(Clone)]
+struct ReplayRecord {
+    server: String,
+    pid: Option<u64>,
+    seq: Option<u64>,
+    line: String,
+}
+
 enum UiEvent {
     Log { server: String, line: String },
+    /// One endpoint's replayed snapshot, delivered once after `replay_end`
+    /// (or once with an empty list if subscribing failed).
+    Replay { lines: Vec<ReplayRecord> },
     Response(String),
+}
+
+fn log_timestamp_key(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    "\u{7f}"
+}
+
+/// Reassemble replay snapshots from multiple process log rings:
+/// - lines from one process (`pid`) are ordered by their ring sequence, which
+///   exactly matches the order that process wrote to stdout;
+/// - different processes are interleaved by log timestamp, preserving each
+///   process's internal sequence while merging them chronologically.
+fn merge_replay_records(records: Vec<ReplayRecord>) -> Vec<ReplayRecord> {
+    if records.len() <= 1 {
+        return records;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut groups: Vec<Vec<ReplayRecord>> = Vec::new();
+    for record in records {
+        let key = match record.pid {
+            Some(pid) => format!("pid:{pid}"),
+            None => format!("srv:{}", record.server),
+        };
+        let idx = match keys.iter().position(|k| *k == key) {
+            Some(idx) => idx,
+            None => {
+                keys.push(key);
+                groups.push(Vec::new());
+                groups.len() - 1
+            }
+        };
+        groups[idx].push(record);
+    }
+    for group in &mut groups {
+        group.sort_by_key(|r| r.seq.unwrap_or(u64::MAX));
+    }
+    let mut indices = vec![0usize; groups.len()];
+    let mut merged = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+    loop {
+        let mut best_group: Option<usize> = None;
+        let mut best_ts: Option<String> = None;
+        for (idx, group) in groups.iter().enumerate() {
+            if let Some(record) = group.get(indices[idx]) {
+                let ts = log_timestamp_key(&record.line).to_string();
+                if best_ts.as_deref().map_or(true, |best| ts.as_str() < best) {
+                    best_ts = Some(ts);
+                    best_group = Some(idx);
+                }
+            }
+        }
+        let Some(group_idx) = best_group else {
+            break;
+        };
+        let record = groups[group_idx][indices[group_idx]].clone();
+        indices[group_idx] += 1;
+        merged.push(record);
+    }
+    merged
 }
 
 fn main() {
@@ -317,6 +396,7 @@ fn main() {
         login: DEFAULT_LOGIN_ADMIN.to_string(),
         world: DEFAULT_WORLD_ADMIN.to_string(),
         game: DEFAULT_GAME_ADMIN.to_string(),
+        patch: DEFAULT_PATCH_ADMIN.to_string(),
         token: None,
     })) {
         Commands::Up(args) => run_up(args),
@@ -658,6 +738,12 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         }
         patch_args.push("--bind".to_string());
         patch_args.push(args.bind.clone());
+        patch_args.push("--admin-port".to_string());
+        patch_args.push(args.admin_patch_port.to_string());
+        if let Some(token) = &args.admin_token {
+            patch_args.push("--admin-token".to_string());
+            patch_args.push(token.clone());
+        }
         spawn_server(
             "patch",
             "patch_server",
@@ -673,6 +759,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         login: format!("127.0.0.1:{}", args.admin_login_port),
         world: format!("127.0.0.1:{}", args.admin_world_port),
         game: format!("127.0.0.1:{}", args.admin_game_port),
+        patch: format!("127.0.0.1:{}", args.admin_patch_port),
         token: args.admin_token.clone(),
     };
 
@@ -680,7 +767,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
         run_headless(rx, &mut children, &endpoints)
     } else {
         thread::sleep(Duration::from_millis(350));
-        run_tui(rx, endpoints, Some(children))
+        run_tui(rx, endpoints, Some(children), 0)
     }
 }
 
@@ -690,6 +777,7 @@ fn run_attach(endpoints: EndpointArgs) -> io::Result<()> {
         ("login", endpoints.login.clone()),
         ("world", endpoints.world.clone()),
         ("game", endpoints.game.clone()),
+        ("patch", endpoints.patch.clone()),
     ] {
         let tx = tx.clone();
         let token = endpoints.token.clone();
@@ -697,9 +785,32 @@ fn run_attach(endpoints: EndpointArgs) -> io::Result<()> {
             let client = AdminClient::new(addr.clone(), token);
             match client.subscribe_logs() {
                 Ok(reader) => {
+                    let mut replay_lines = Vec::new();
+                    let mut in_replay = true;
+                    let mut replay_sent = false;
                     for line in reader.lines().map_while(Result::ok) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                            if let Some(log_line) = val.get("line").and_then(Value::as_str) {
+                        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        if val.get("event").and_then(Value::as_str) == Some("replay_end") {
+                            if in_replay {
+                                in_replay = false;
+                                let _ = tx.send(UiEvent::Replay {
+                                    lines: std::mem::take(&mut replay_lines),
+                                });
+                                replay_sent = true;
+                            }
+                            continue;
+                        }
+                        if let Some(log_line) = val.get("line").and_then(Value::as_str) {
+                            if in_replay {
+                                replay_lines.push(ReplayRecord {
+                                    server: name.to_string(),
+                                    pid: val.get("pid").and_then(Value::as_u64),
+                                    seq: val.get("seq").and_then(Value::as_u64),
+                                    line: log_line.to_string(),
+                                });
+                            } else {
                                 let _ = tx.send(UiEvent::Log {
                                     server: name.to_string(),
                                     line: log_line.to_string(),
@@ -707,8 +818,14 @@ fn run_attach(endpoints: EndpointArgs) -> io::Result<()> {
                             }
                         }
                     }
+                    if !replay_sent {
+                        let _ = tx.send(UiEvent::Replay {
+                            lines: std::mem::take(&mut replay_lines),
+                        });
+                    }
                 }
                 Err(err) => {
+                    let _ = tx.send(UiEvent::Replay { lines: Vec::new() });
                     let _ = tx.send(UiEvent::Log {
                         server: name.to_string(),
                         line: format!("!! log subscription failed: {err}"),
@@ -718,14 +835,19 @@ fn run_attach(endpoints: EndpointArgs) -> io::Result<()> {
         });
     }
     drop(tx);
-    run_tui(rx, endpoints, None)
+    run_tui(rx, endpoints, None, 4)
 }
 
 fn graceful_shutdown_children(endpoints: &EndpointArgs) {
     // Ask every service to disconnect its clients cleanly before the
     // supervisor terminates the child processes. `dal_all` exposes all three
     // admin ports in one process; the extra calls fail harmlessly once it exits.
-    for addr in [&endpoints.login, &endpoints.world, &endpoints.game] {
+    for addr in [
+        &endpoints.login,
+        &endpoints.world,
+        &endpoints.game,
+        &endpoints.patch,
+    ] {
         let client = AdminClient::new(addr.clone(), endpoints.token.clone());
         let _ = client.command(json!({"cmd": "shutdown"}));
     }
@@ -803,6 +925,30 @@ fn build_request(server: &str, input: &str) -> Result<(String, Value), String> {
             if parts.len() < 2 {
                 return Err("usage: login delete_user <username>".into());
             }
+            req["username"] = json!(parts[1]);
+        }
+        ("login", "ban_user") | ("login", "ban") => {
+            if parts.len() < 2 {
+                return Err("usage: login ban_user <username> [days]".into());
+            }
+            req["cmd"] = json!("ban_user");
+            req["username"] = json!(parts[1]);
+            let days = if let Some(raw) = parts.get(2) {
+                raw.parse::<u64>()
+                    .map_err(|_| "days must be an integer between 1 and 36500")?
+            } else {
+                1
+            };
+            if !(1..=36_500).contains(&days) {
+                return Err("days must be between 1 and 36500".into());
+            }
+            req["days"] = json!(days);
+        }
+        ("login", "unban_user") | ("login", "unban") => {
+            if parts.len() < 2 {
+                return Err("usage: login unban_user <username>".into());
+            }
+            req["cmd"] = json!("unban_user");
             req["username"] = json!(parts[1]);
         }
         ("world", "set_cra") => {
@@ -895,10 +1041,10 @@ fn parse_log_line(server: &str, raw: &str) -> LogLine {
     // Detect a service tag embedded in the line (needed for `dal_all`, where
     // one process logs for all three services).
     let mut resolved_server = server.to_string();
-    for tag in ["login", "world", "game", "patch"] {
+    for tag in ["all", "login", "world", "game", "patch"] {
         let marker = format!("[{tag}] ");
         if let Some(rest) = message.strip_prefix(&marker) {
-            if resolved_server == "all" {
+            if tag == "all" || resolved_server == "all" {
                 resolved_server = tag.to_string();
             }
             message = rest.to_string();
@@ -1020,6 +1166,7 @@ fn run_tui(
     rx: Receiver<UiEvent>,
     endpoints: EndpointArgs,
     mut children: Option<Vec<Child>>,
+    expected_replays: usize,
 ) -> io::Result<()> {
     terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -1039,6 +1186,9 @@ fn run_tui(
     let mut history: Vec<String> = Vec::new();
     let mut history_pos: Option<usize> = None;
     let mut log_scroll: usize = 0; // lines scrolled up from the bottom (0 = follow)
+    // Default on so mouse-wheel scrolling and scrollbar dragging work; drag
+    // text in-app to select and Ctrl+Shift+C copies the selection. F2 turns
+    // capture off for terminal-native selection.
     let mut mouse_capture = true;
     let mut dragging_scrollbar = false;
     let mut layout: Option<ScreenLayout> = None;
@@ -1046,6 +1196,13 @@ fn run_tui(
     let mut selection_cursor: Option<(usize, usize)> = None;
     let mut dragging_selection = false;
     let mut last_size = terminal::size().unwrap_or((100, 30));
+    let mut pending_replays = expected_replays;
+    let mut replay_lines: Vec<ReplayRecord> = Vec::new();
+    let mut pending_live: VecDeque<UiEvent> = VecDeque::new();
+    let mut help_active = false;
+    let mut quit_armed_until: Option<Instant> = None;
+    let mut quit_previous_output: Option<VecDeque<String>> = None;
+    let mut quit_previous_help = false;
 
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let forward_tx = ui_tx.clone();
@@ -1061,6 +1218,16 @@ fn run_tui(
             if STOP.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            if let Some(deadline) = quit_armed_until {
+                if Instant::now() >= deadline {
+                    quit_armed_until = None;
+                    if let Some(prev) = quit_previous_output.take() {
+                        output_lines = prev;
+                        help_active = quit_previous_help;
+                        dirty = true;
+                    }
+                }
+            }
             // Drain inbound events without blocking.
             let mut drained = 0;
             while drained < 200 {
@@ -1069,18 +1236,49 @@ fn run_tui(
                         drained += 1;
                         dirty = true;
                         match event {
+                            UiEvent::Log { server, line } if pending_replays > 0 => {
+                                pending_live.push_back(UiEvent::Log { server, line });
+                            }
                             UiEvent::Log { server, line } => {
                                 logs.push_back(parse_log_line(&server, &line));
-                                selection_anchor = None;
-                                selection_cursor = None;
-                                dragging_selection = false;
-                                if log_scroll > 0 {
+                                // Keep a selection (and its anchor) stable while logs
+                                // stream in by holding the current viewport.
+                                if log_scroll > 0 || selection_anchor.is_some() {
                                     log_scroll = log_scroll.saturating_add(1);
                                 }
                                 while logs.len() > TUI_LOG_CAPACITY {
                                     logs.pop_front();
                                     if log_scroll > 0 {
                                         log_scroll = log_scroll.saturating_sub(1);
+                                    }
+                                }
+                            }
+                            UiEvent::Replay { lines } => {
+                                if pending_replays > 0 {
+                                    pending_replays -= 1;
+                                    replay_lines.extend(lines);
+                                    if pending_replays == 0 {
+                                        let merged = merge_replay_records(std::mem::take(&mut replay_lines));
+                                        for record in merged {
+                                            logs.push_back(parse_log_line(
+                                                &record.server,
+                                                &record.line,
+                                            ));
+                                        }
+                                        while let Some(ev) = pending_live.pop_front() {
+                                            match ev {
+                                                UiEvent::Log { server, line } => {
+                                                    logs.push_back(parse_log_line(&server, &line));
+                                                }
+                                                UiEvent::Response(resp) => {
+                                                    push_output(&mut output_lines, &resp);
+                                                }
+                                                UiEvent::Replay { .. } => {}
+                                            }
+                                        }
+                                        while logs.len() > TUI_LOG_CAPACITY {
+                                            logs.pop_front();
+                                        }
                                     }
                                 }
                             }
@@ -1097,9 +1295,14 @@ fn run_tui(
                 last_size = size;
                 dirty = true;
             }
-            while event::poll(Duration::from_millis(30))? {
+            let mut handled_terminal = false;
+            let mut read_count = 0usize;
+            while read_count < 256 && event::poll(Duration::from_millis(0))? {
+                read_count += 1;
+                handled_terminal = true;
                 dirty = true;
-                match event::read()? {
+                let ev = event::read()?;
+                match ev {
                     Event::Paste(text) => {
                         input.push_str(&text.replace(['\r', '\n'], " "));
                     }
@@ -1177,34 +1380,7 @@ fn run_tui(
                         MouseEventKind::Up(MouseButton::Left) => {
                             if dragging_selection {
                                 dragging_selection = false;
-                                if let (Some(l), Some(anchor), Some(cursor)) =
-                                    (layout.as_ref(), selection_anchor, selection_cursor)
-                                {
-                                    if anchor != cursor {
-                                        let text =
-                                            extract_selection(&l.visible_lines, anchor, cursor);
-                                        if !text.is_empty() {
-                                            let copied = text.chars().count();
-                                            match copy_to_clipboard(&text) {
-                                                Ok(()) => push_output(
-                                                    &mut output_lines,
-                                                    &format!("copied {copied} chars to clipboard"),
-                                                ),
-                                                Err(err) => push_output(
-                                                    &mut output_lines,
-                                                    &format!("clipboard copy failed: {err}"),
-                                                ),
-                                            }
-                                            selection_anchor = None;
-                                            selection_cursor = None;
-                                            dirty = true;
-                                        }
-                                    } else {
-                                        selection_anchor = None;
-                                        selection_cursor = None;
-                                        dirty = true;
-                                    }
-                                }
+                                dirty = true;
                             }
                             dragging_scrollbar = false;
                         }
@@ -1214,11 +1390,87 @@ fn run_tui(
                         if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
                             continue;
                         }
-                        match key.code {
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                return Ok(());
+                        let copy_selection = match key.code {
+                            KeyCode::Char(c)
+                                if c.eq_ignore_ascii_case(&'c')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+                            {
+                                true
                             }
-                            KeyCode::Esc => return Ok(()),
+                            KeyCode::Insert if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+                            _ => false,
+                        };
+                        if copy_selection {
+                            if let (Some(l), Some(anchor), Some(cursor)) =
+                                (layout.as_ref(), selection_anchor, selection_cursor)
+                            {
+                                let text = extract_selection(&l.visible_lines, anchor, cursor);
+                                if !text.is_empty() {
+                                    let copied = text.chars().count();
+                                    match copy_to_clipboard(&text) {
+                                        Ok(()) => push_output(
+                                            &mut output_lines,
+                                            &format!("copied {copied} chars to clipboard"),
+                                        ),
+                                        Err(err) => push_output(
+                                            &mut output_lines,
+                                            &format!("clipboard copy failed: {err}"),
+                                        ),
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                            continue;
+                        }
+                        match key.code {
+                            KeyCode::Char(c)
+                                if c.eq_ignore_ascii_case(&'c')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                let now = Instant::now();
+                                if quit_armed_until.is_some_and(|deadline| now <= deadline) {
+                                    return Ok(());
+                                }
+                                quit_armed_until = Some(now + Duration::from_secs(3));
+                                quit_previous_output = Some(output_lines.clone());
+                                quit_previous_help = help_active;
+                                help_active = false;
+                                push_output(
+                                    &mut output_lines,
+                                    "Press Ctrl+C again within 3 seconds to quit (Esc cancels).\nUse Ctrl+Shift+C to copy selected text.",
+                                );
+                                dirty = true;
+                            }
+                            KeyCode::Esc => {
+                                let mut changed = false;
+                                if quit_armed_until.is_some() {
+                                    quit_armed_until = None;
+                                    if let Some(prev) = quit_previous_output.take() {
+                                        output_lines = prev;
+                                        help_active = quit_previous_help;
+                                    }
+                                    changed = true;
+                                }
+                                if help_active {
+                                    output_lines.clear();
+                                    output_lines.push_back(
+                                        "ready — type `help` for commands".to_string(),
+                                    );
+                                    help_active = false;
+                                    changed = true;
+                                }
+                                if selection_anchor.is_some() || selection_cursor.is_some() {
+                                    selection_anchor = None;
+                                    selection_cursor = None;
+                                    dragging_selection = false;
+                                    dragging_scrollbar = false;
+                                    changed = true;
+                                }
+                                if changed {
+                                    dirty = true;
+                                }
+                            }
                             KeyCode::Tab => {
                                 server_hint = match server_hint.as_str() {
                                     "login" => "world",
@@ -1261,15 +1513,18 @@ fn run_tui(
                                     selection_anchor = None;
                                     selection_cursor = None;
                                     output_lines.clear();
+                                    help_active = false;
                                     continue;
                                 }
                                 if line == "help" {
                                     set_help_output(&mut output_lines);
+                                    help_active = true;
                                     continue;
                                 }
                                 if line.is_empty() {
                                     continue;
                                 }
+                                help_active = false;
                                 history.push(line.clone());
                                 if line == "settings" || line == "verbose" || line.starts_with("verbose ") {
                                     let req = if line == "settings" {
@@ -1361,13 +1616,13 @@ fn run_tui(
                                     execute!(stdout, EnableMouseCapture)?;
                                     push_output(
                                         &mut output_lines,
-                                        "mouse capture ON — wheel/drag scrollbar and in-TUI text selection (auto-copy).",
+                                        "mouse capture ON — mouse wheel/scrollbar drag and in-TUI selection; Ctrl+Shift+C copies selection.",
                                     );
                                 } else {
                                     execute!(stdout, DisableMouseCapture)?;
                                     push_output(
                                         &mut output_lines,
-                                        "mouse capture OFF — terminal native selection works; F2 restores scrollbar/wheel.",
+                                        "mouse capture OFF — terminal-native mouse selection/copy works (wheel/scrollbar disabled until F2).",
                                     );
                                 }
                             }
@@ -1392,8 +1647,14 @@ fn run_tui(
                     dragging_scrollbar,
                     selection_anchor,
                     selection_cursor,
+                    help_active,
                 )?);
                 dirty = false;
+            }
+            if !handled_terminal {
+                // Sleep briefly, then handle any UI/terminal events immediately
+                // without a fixed post-event delay before redrawing.
+                let _ = event::poll(Duration::from_millis(15))?;
             }
         }
     })();
@@ -1429,20 +1690,52 @@ fn push_output(output_lines: &mut VecDeque<String>, text: &str) {
 fn set_help_output(output_lines: &mut VecDeque<String>) {
     output_lines.clear();
     for line in [
-        "Target is the prompt: [login >], [world >], [game >] | Tab cycles server",
-        "Bare commands go to current server; explicit `world ...` prefix still works",
-        "login  create_user|delete_user|set_password <user> [pass] | list_users | status",
-        "world  set_cra <user> <amount> [char] | set_rank <user> <rank> [char]",
-        "world  create_character|delete_character <user> <name> | list_characters <user>",
-        "game   status | list_rooms | kick <user|character> | broadcast <message>",
-        "verbose on|off  (runtime payload hexdumps; credentials/tokens redacted)",
-        "settings        (show status/verbose of login, world and game)",
-        "PgUp/PgDn scroll logs | Home top | End follow | wheel/drag scrollbar",
-        "Drag log text to select & auto-copy | F2 toggles mouse capture",
-        "clear | help | quit   (paste supported; F2-off restores terminal native selection)",
+        "Commands: bare = active target; prefix with login / world / game",
+        "         Tab switches target | Up/Down history | Ctrl+C twice quits | Esc cancels/clears",
+        "",
+        "TARGET   COMMAND           ARGUMENTS               COMMAND           ARGUMENTS",
+        "LOGIN    create_user       <user> <pass>           delete_user       <user>",
+        "         set_password      <user> <pass>           list_users",
+        "         ban_user          <user> [days]           unban_user        <user>",
+        "WORLD    create_character  <user> <name>           delete_character  <user> <name>",
+        "         list_characters   <user>                  set_cra           <user> <amount> [char]",
+        "         set_rank          <user> <rank> [char]",
+        "GAME     list_rooms                                kick              <user|character>",
+        "         broadcast         <message>",
+        "MISC     verbose           on|off                  settings",
+        "         status                                    clear",
+        "         help                                      quit",
     ] {
         output_lines.push_back(line.to_string());
     }
+}
+
+fn style_help_table_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let columns = [
+        (0usize, 9usize, format!("{BOLD}{YELLOW}")),
+        (9, 27, format!("{BOLD}{CYAN}")),
+        (27, 51, format!("{WHITE}")),
+        (51, 69, format!("{BOLD}{CYAN}")),
+        (69, chars.len(), format!("{WHITE}")),
+    ];
+    let mut out = String::new();
+    for (start, end, style) in columns {
+        let start = start.min(chars.len());
+        let end = end.min(chars.len());
+        if start >= end {
+            continue;
+        }
+        let segment: String = chars[start..end].iter().collect();
+        if segment.trim().is_empty() {
+            out.push_str(&segment);
+        } else {
+            out.push_str(&style);
+            out.push_str(&segment);
+            out.push_str(RESET);
+        }
+    }
+    out
 }
 
 fn draw_tui(
@@ -1455,6 +1748,7 @@ fn draw_tui(
     scrollbar_active: bool,
     selection_anchor: Option<(usize, usize)>,
     selection_cursor: Option<(usize, usize)>,
+    help_active: bool,
 ) -> io::Result<ScreenLayout> {
     let (cols, rows) = terminal::size().unwrap_or((100, 30));
     let cols = cols as usize;
@@ -1474,14 +1768,16 @@ fn draw_tui(
     }
 
     // Wrap output lines to the pane width and show at most 10 lines.
+    let wrap_width = if help_active { cols } else { cols.saturating_sub(9) };
     let mut rendered_output: Vec<String> = Vec::new();
     for line in output_lines {
-        rendered_output.extend(wrap_line(line, cols.saturating_sub(9)));
+        rendered_output.extend(wrap_line(line, wrap_width));
     }
-    if rendered_output.len() > 10 {
-        rendered_output = rendered_output.split_off(rendered_output.len() - 10);
+    let max_output_h = rows.saturating_sub(6).clamp(1, 16);
+    if rendered_output.len() > max_output_h {
+        rendered_output = rendered_output.split_off(rendered_output.len() - max_output_h);
     }
-    let output_h = rendered_output.len().clamp(1, 10);
+    let output_h = rendered_output.len().clamp(1, max_output_h);
     let log_rows = rows.saturating_sub(output_h + 3);
     let log_sep_row = log_rows;
     let output_start = log_sep_row + 1;
@@ -1525,11 +1821,15 @@ fn draw_tui(
         _ => None,
     };
     let mut visible_lines: Vec<String> = Vec::with_capacity(log_rows);
-    queue!(stdout, cursor::Hide)?;
+    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+    // Synchronized-update mode (ignored by terminals that lack it) avoids
+    // visible tearing/flicker while the log pane redraws.
+    out.extend_from_slice(b"\x1b[?2026h");
+    queue!(out, cursor::Hide)?;
     // Logs pane.
     for row in 0..log_rows {
         queue!(
-            stdout,
+            out,
             MoveTo(0, row as u16),
             Clear(ClearType::UntilNewLine)
         )?;
@@ -1560,7 +1860,7 @@ fn draw_tui(
         }
         visible_lines.push(plain);
         if !draw_line.is_empty() {
-            write!(stdout, "{draw_line}")?;
+            write!(out, "{draw_line}")?;
         }
         if show_scrollbar {
             let ch = if row >= thumb_top && row < thumb_top + thumb_h {
@@ -1572,13 +1872,13 @@ fn draw_tui(
             } else {
                 format!("{DIM}│{RESET}")
             };
-            queue!(stdout, MoveTo(cols.saturating_sub(1) as u16, row as u16))?;
-            write!(stdout, "{ch}")?;
+            queue!(out, MoveTo(cols.saturating_sub(1) as u16, row as u16))?;
+            write!(out, "{ch}")?;
         }
     }
     // Blank separator.
     queue!(
-        stdout,
+        out,
         MoveTo(0, log_sep_row as u16),
         Clear(ClearType::UntilNewLine)
     )?;
@@ -1586,22 +1886,38 @@ fn draw_tui(
     for offset in 0..output_h {
         let row = output_start + offset;
         queue!(
-            stdout,
+            out,
             MoveTo(0, row as u16),
             Clear(ClearType::UntilNewLine)
         )?;
         let text = rendered_output.get(offset).cloned().unwrap_or_default();
-        let avail = cols.saturating_sub(9);
+        let avail = if help_active { cols } else { cols.saturating_sub(9) };
         let text = truncate_chars(&text, avail);
-        if offset == 0 {
-            write!(stdout, "{MAGENTA}[dalctl]{RESET} {text}")?;
+        if help_active {
+            if offset == 0 {
+                write!(out, "{MAGENTA}[dalctl]{RESET} {text}")?;
+            } else if offset >= 3
+                && !text.is_empty()
+                && (text.starts_with("TARGET")
+                    || text.starts_with("LOGIN")
+                    || text.starts_with("WORLD")
+                    || text.starts_with("GAME")
+                    || text.starts_with("MISC")
+                    || text.starts_with("         "))
+            {
+                write!(out, "{}", style_help_table_line(&text))?;
+            } else {
+                write!(out, "{text}")?;
+            }
+        } else if offset == 0 {
+            write!(out, "{MAGENTA}[dalctl]{RESET} {text}")?;
         } else {
-            write!(stdout, "        {text}")?;
+            write!(out, "         {text}")?;
         }
     }
     // Blank separator before input.
     queue!(
-        stdout,
+        out,
         MoveTo(0, rows.saturating_sub(2) as u16),
         Clear(ClearType::UntilNewLine)
     )?;
@@ -1618,14 +1934,16 @@ fn draw_tui(
         input.to_string()
     };
     queue!(
-        stdout,
+        out,
         MoveTo(0, input_row as u16),
         Clear(ClearType::UntilNewLine)
     )?;
-    write!(stdout, "{prompt_styled}{shown_input}")?;
+    write!(out, "{prompt_styled}{shown_input}")?;
     let cursor_x = (visible_len(&prompt_plain) + shown_input.chars().count())
         .min(cols.saturating_sub(1)) as u16;
-    queue!(stdout, MoveTo(cursor_x, input_row as u16), cursor::Show)?;
+    queue!(out, MoveTo(cursor_x, input_row as u16), cursor::Show)?;
+    out.extend_from_slice(b"\x1b[?2026l");
+    stdout.write_all(&out)?;
     stdout.flush()?;
     Ok(ScreenLayout {
         metrics,

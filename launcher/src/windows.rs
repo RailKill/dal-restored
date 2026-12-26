@@ -17,9 +17,24 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, GetStockObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, FF_MODERN, FIXED_PITCH, FW_NORMAL, HBRUSH, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    BeginPaint, CreateFontW, CreateSolidBrush, DrawTextW, EndPaint, FillRect, GetStockObject,
+    InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_MODERN, FIXED_PITCH, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    GdipAddPathArcI, GdipClosePathFigure, GdipCreateBitmapFromFile, GdipCreateFromHDC,
+    GdipCreateLineBrushFromRectI, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill,
+    GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    GdipDrawImageRectI, GdipDrawLineI, GdipDrawPath, GdipFillPath, GdipFillRectangleI,
+    GdipSetInterpolationMode, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput,
+    FillModeAlternate, GpBitmap, GpBrush, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen,
+    GpSolidFill, InterpolationModeHighQualityBicubic, LinearGradientModeVertical, Rect,
+    SmoothingModeAntiAlias, UnitPixel, WrapModeTile,
+};
+use windows_sys::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED, ODS_SELECTED};
 use windows_sys::Win32::System::Console::SetConsoleTitleW;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -59,20 +74,47 @@ const ID_BTN_DALCTL: i32 = 306;
 const ID_BTN_CLOSE_HOSTING: i32 = 307;
 const ID_BTN_PLAY_LOCAL: i32 = 308;
 const ID_BTN_LAUNCH_HOSTED: i32 = 309;
-const ID_STATUS: i32 = 401;
+const ID_BTN_ACCOUNT_HELP: i32 = 310;
 const ID_LOG: i32 = 402;
-const ID_HINT: i32 = 403;
+const ID_ADAPTER_MENU_BASE: u32 = 1000;
+
+const CLIENT_W: i32 = 880;
+const CLIENT_H: i32 = 640;
+
+const BG_TOP: u32 = 0xFF101720;
+const BG_BOT: u32 = 0xFF0A0E14;
+const CARD: u32 = 0xFF18212D;
+const BORDER: u32 = 0xFF2D3B4D;
+const BORDER_SOFT: u32 = 0xFF232F3F;
+const TEXT: u32 = 0xFFEAF0F7;
+const TEXT_MUTED: u32 = 0xFF9AA9BC;
+const TEXT_DIM: u32 = 0xFF728196;
+const ACCENT_CYAN: u32 = 0xFF66C8E8;
+const FIELD_BG: u32 = 0xFF121A25;
+const LOG_BG: u32 = 0xFF0A1017;
+
+const BTN_BLUE_TOP: u32 = 0xFF3D8BD2;
+const BTN_BLUE_BOT: u32 = 0xFF1E5A91;
+const BTN_BLUE_BORDER: u32 = 0xFF78C7F2;
+const BTN_GOLD_TOP: u32 = 0xFFDDBE84;
+const BTN_GOLD_BOT: u32 = 0xFF9B763E;
+const BTN_GOLD_BORDER: u32 = 0xFFF5DFAE;
+const BTN_DARK_TOP: u32 = 0xFF2D394C;
+const BTN_DARK_BOT: u32 = 0xFF1D2736;
+const BTN_DARK_BORDER: u32 = 0xFF4C607A;
+const BTN_DANGER_TOP: u32 = 0xFF7A3944;
+const BTN_DANGER_BOT: u32 = 0xFF4E242C;
+const BTN_DANGER_BORDER: u32 = 0xFFBE6470;
+const BTN_HERO_TOP: u32 = 0xFF24557F;
+const BTN_HERO_BOT: u32 = 0xFF102B48;
+const BTN_HERO_BORDER: u32 = 0xFF57A7D6;
 
 const TIMER_ID: usize = 1;
 const EM_SETSEL_MSG: u32 = 0x00b1;
 const EM_REPLACESEL_MSG: u32 = 0x00c2;
 const EM_SETLIMITTEXT_MSG: u32 = 0x00c5;
 const MAX_LOG_LINES: usize = 2000;
-const ADMIN_PORTS: [u16; 3] = [11000, 11001, 11003];
-
-const BM_GETCHECK_VALUE: u32 = 0x00f0;
-const BM_SETCHECK_MSG: u32 = 0x00f1;
-const BST_CHECKED_VALUE: usize = 1;
+const ADMIN_PORTS: [u16; 4] = [11000, 11001, 11002, 11003];
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -105,8 +147,12 @@ pub fn show_error(msg: &str) {
 }
 
 fn message_box(hwnd: HWND, msg: &str, flags: MESSAGEBOX_STYLE) {
+    message_box_titled(hwnd, "DAL Restored", msg, flags);
+}
+
+fn message_box_titled(hwnd: HWND, title: &str, msg: &str, flags: MESSAGEBOX_STYLE) {
     let text = wide(msg);
-    let caption = wide("DAL Restored");
+    let caption = wide(title);
     unsafe {
         MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), flags);
     }
@@ -185,6 +231,7 @@ struct HostSession {
 
 struct UiState {
     root: PathBuf,
+    hwnd: HWND,
     outcome: Option<Outcome>,
     hosting: bool,
     window_closing: bool,
@@ -192,7 +239,6 @@ struct UiState {
     host_controls: Vec<HWND>,
     hosting_controls: Vec<HWND>,
     log_hwnd: HWND,
-    status_hwnd: HWND,
     dalctl_btn: HWND,
     launch_btn: HWND,
     launch_hosted_btn: HWND,
@@ -200,12 +246,18 @@ struct UiState {
     attach_proc: HANDLE,
     log_lines: usize,
     lan_candidates: Vec<LanCandidate>,
+    status_text: String,
+    theme: Option<Theme>,
+    persist_checked: bool,
+    launch_client_checked: bool,
+    hosting_persist: bool,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
             root: PathBuf::new(),
+            hwnd: std::ptr::null_mut(),
             outcome: None,
             hosting: false,
             window_closing: false,
@@ -213,7 +265,6 @@ impl Default for UiState {
             host_controls: Vec::new(),
             hosting_controls: Vec::new(),
             log_hwnd: std::ptr::null_mut(),
-            status_hwnd: std::ptr::null_mut(),
             dalctl_btn: std::ptr::null_mut(),
             launch_btn: std::ptr::null_mut(),
             launch_hosted_btn: std::ptr::null_mut(),
@@ -221,12 +272,298 @@ impl Default for UiState {
             attach_proc: std::ptr::null_mut(),
             log_lines: 0,
             lan_candidates: Vec::new(),
+            status_text: String::new(),
+            theme: None,
+            persist_checked: false,
+            launch_client_checked: true,
+            hosting_persist: false,
         }
     }
 }
 
 thread_local! {
     static UI_STATE: RefCell<UiState> = RefCell::new(UiState::default());
+}
+
+
+fn argb(r: u8, g: u8, b: u8) -> u32 {
+    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+fn gdi_color(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xff;
+    let g = (argb >> 8) & 0xff;
+    let b = argb & 0xff;
+    r | (g << 8) | (b << 16)
+}
+
+#[derive(Clone, Copy)]
+struct FontSet {
+    hero_title: HFONT,
+    hero_sub: HFONT,
+    h2: HFONT,
+    body: HFONT,
+    small: HFONT,
+    button: HFONT,
+    input: HFONT,
+    log: HFONT,
+}
+
+#[derive(Clone, Copy)]
+struct Theme {
+    fonts: FontSet,
+    logo: *mut GpBitmap,
+    icon_local: *mut GpBitmap,
+    edit_brush: HBRUSH,
+    log_brush: HBRUSH,
+    card_brush: HBRUSH,
+    bg_brush: HBRUSH,
+    hero_brush: HBRUSH,
+}
+
+unsafe fn make_font(px: i32, weight: i32, face: &str, pitch: u32) -> HFONT {
+    let name = wide(face);
+    CreateFontW(
+        -px,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        pitch,
+        name.as_ptr(),
+    )
+}
+
+fn asset_candidates(root: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let rel = Path::new("assets").join("images").join(name);
+    out.push(root.join(&rel));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join(&rel));
+        }
+    }
+    out.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(&rel));
+    out
+}
+
+fn find_asset(root: &Path, name: &str) -> Option<PathBuf> {
+    asset_candidates(root, name).into_iter().find(|p| p.is_file())
+}
+
+unsafe fn init_theme(root: &Path) -> Theme {
+    let input = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        DebugEventCallback: 0,
+        SuppressBackgroundThread: 0,
+        SuppressExternalCodecs: 0,
+    };
+    let mut token: usize = 0;
+    let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+    let load = |name: &str| -> *mut GpBitmap {
+        let Some(path) = find_asset(root, name) else {
+            return std::ptr::null_mut();
+        };
+        let w = wide(&path.to_string_lossy());
+        let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+        if GdipCreateBitmapFromFile(w.as_ptr(), &mut bmp) == 0 {
+            bmp
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    let logo = load("logo_alt.png");
+    let icon_local = load("icon_local.png");
+    let fallback = GetStockObject(DEFAULT_GUI_FONT) as HFONT;
+    let mk = |px: i32, weight: i32, face: &str| {
+        let f = make_font(px, weight, face, 0);
+        if f.is_null() { fallback } else { f }
+    };
+    let log_font = make_font(13, 400, "Consolas", (FIXED_PITCH | FF_MODERN) as u32);
+    let fonts = FontSet {
+        hero_title: mk(28, 600, "Segoe UI"),
+        hero_sub: mk(14, 400, "Segoe UI"),
+        h2: mk(20, 600, "Segoe UI"),
+        body: mk(14, 400, "Segoe UI"),
+        small: mk(12, 400, "Segoe UI"),
+        button: mk(14, 600, "Segoe UI"),
+        input: mk(14, 400, "Segoe UI"),
+        log: if log_font.is_null() { fallback } else { log_font },
+    };
+    Theme {
+        fonts,
+        logo,
+        icon_local,
+        edit_brush: CreateSolidBrush(gdi_color(FIELD_BG)),
+        log_brush: CreateSolidBrush(gdi_color(LOG_BG)),
+        card_brush: CreateSolidBrush(gdi_color(CARD)),
+        bg_brush: CreateSolidBrush(gdi_color(BG_BOT)),
+        hero_brush: CreateSolidBrush(gdi_color(argb(14, 20, 28))),
+    }
+}
+
+unsafe fn load_window_icon(root: &Path) -> HICON {
+    if let Some(path) = find_asset(root, "icon_local.ico") {
+        let w = wide(&path.to_string_lossy());
+        let h = LoadImageW(
+            std::ptr::null_mut(),
+            w.as_ptr(),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE,
+        );
+        if !h.is_null() {
+            return h as HICON;
+        }
+    }
+    let h = LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as *const u16);
+    if !h.is_null() { h } else { std::ptr::null_mut() }
+}
+
+unsafe fn gp_round_rect(
+    g: *mut GpGraphics,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    top: u32,
+    bottom: u32,
+    border: u32,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if radius <= 0 {
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(top, &mut brush) == 0 {
+            GdipFillRectangleI(g, brush as *mut GpBrush, x, y, w, h);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+        return;
+    }
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
+        return;
+    }
+    let d = if radius <= 0 { 0 } else { (radius * 2).min(w).min(h) };
+    if d > 0 {
+        GdipAddPathArcI(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArcI(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    } else {
+        GdipAddPathArcI(path, x, y, 1, 1, 0.0, 0.0);
+    }
+    if top == bottom {
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(top, &mut brush) == 0 {
+            GdipFillPath(g, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    } else {
+        let rect = Rect { X: x, Y: y, Width: w, Height: h };
+        let mut brush: *mut GpLineGradient = std::ptr::null_mut();
+        if GdipCreateLineBrushFromRectI(
+            &rect,
+            top,
+            bottom,
+            LinearGradientModeVertical,
+            WrapModeTile,
+            &mut brush,
+        ) == 0
+        {
+            GdipFillPath(g, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    }
+    if border != 0 {
+        let mut pen: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(border, 1.0, UnitPixel, &mut pen) == 0 {
+            GdipDrawPath(g, pen, path);
+            GdipDeletePen(pen);
+        }
+    }
+    GdipDeletePath(path);
+}
+
+
+unsafe fn draw_text_gdi(
+    hdc: HDC,
+    text: &str,
+    font: HFONT,
+    color: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    flags: u32,
+) {
+    let old = SelectObject(hdc, font as HGDIOBJ);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, gdi_color(color));
+    let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    let mut text_w = wide(text);
+    DrawTextW(hdc, text_w.as_mut_ptr(), -1, &mut rc, flags | DT_NOPREFIX);
+    SelectObject(hdc, old);
+}
+
+unsafe fn draw_text_center(
+    hdc: HDC,
+    text: &str,
+    font: HFONT,
+    color: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    draw_text_gdi(
+        hdc,
+        text,
+        font,
+        color,
+        x,
+        y,
+        w,
+        h,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+}
+
+unsafe fn control_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+    let mut buf = vec![0u16; len + 1];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), (len + 1) as i32);
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+unsafe fn draw_bitmap_in(
+    g: *mut GpGraphics,
+    bmp: *mut GpBitmap,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    if bmp.is_null() {
+        return;
+    }
+    GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+    GdipDrawImageRectI(g, bmp as *mut GpImage, x, y, w, h);
 }
 
 unsafe fn add_control(
@@ -259,6 +596,12 @@ unsafe fn add_control(
     );
     if !hwnd.is_null() {
         SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+        if class == "BUTTON" && (style & (BS_OWNERDRAW as u32)) != 0 {
+            // Prevent the system theme from drawing a rectangular button frame
+            // behind our rounded owner-drawn surface.
+            let empty = wide("");
+            SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
+        }
     }
     hwnd
 }
@@ -300,15 +643,17 @@ struct CreatedUi {
     host_controls: Vec<HWND>,
     hosting_controls: Vec<HWND>,
     log_hwnd: HWND,
-    status_hwnd: HWND,
     dalctl_btn: HWND,
     launch_btn: HWND,
     launch_hosted_btn: HWND,
     close_btn: HWND,
+    theme: Theme,
 }
 
-unsafe fn create_local_window() -> Result<CreatedUi, String> {
+unsafe fn create_local_window(root: &Path) -> Result<CreatedUi, String> {
     let hinst = GetModuleHandleW(std::ptr::null());
+    let theme = init_theme(root);
+    let win_icon = load_window_icon(root);
     let class_name = wide("DalRestoredLauncherW");
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -317,24 +662,33 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: std::ptr::null_mut(),
+        hIcon: win_icon,
         hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-        hbrBackground: 6 as HBRUSH, // COLOR_WINDOW + 1
+        hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: class_name.as_ptr(),
-        hIconSm: std::ptr::null_mut(),
+        hIconSm: win_icon,
     };
     let _ = RegisterClassExW(&wc); // ignore ERROR_CLASS_ALREADY_EXISTS
-    let title = wide("DAL Restored - Local / LAN");
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_MINIMIZEBOX;
+    let mut wr = RECT { left: 0, top: 0, right: CLIENT_W, bottom: CLIENT_H };
+    AdjustWindowRectEx(&mut wr, style, 0, 0);
+    let win_w = (wr.right - wr.left).max(CLIENT_W);
+    let win_h = (wr.bottom - wr.top).max(CLIENT_H);
+    let screen_w = GetSystemMetrics(SM_CXSCREEN);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN);
+    let win_x = ((screen_w - win_w) / 2).max(0);
+    let win_y = ((screen_h - win_h) / 2).max(0);
+    let title = wide("DAL Restored - Local & LAN");
     let hwnd = CreateWindowExW(
         0,
         class_name.as_ptr(),
         title.as_ptr(),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        140,
-        100,
-        640,
-        600,
+        style,
+        win_x,
+        win_y,
+        win_w,
+        win_h,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hinst,
@@ -343,8 +697,20 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
     if hwnd.is_null() {
         return Err("failed to create launcher window".into());
     }
+    if !win_icon.is_null() {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, win_icon as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, win_icon as isize);
+    }
+    // Dark title bar on Windows 10 20H1+ / Windows 11 (ignored elsewhere).
+    let dark_title: i32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        20,
+        &dark_title as *const i32 as *const std::ffi::c_void,
+        size_of::<i32>() as u32,
+    );
 
-    let font = GetStockObject(DEFAULT_GUI_FONT);
+    let fonts = theme.fonts;
     let candidates = detect_lan_candidates();
     let detected = candidates
         .first()
@@ -354,222 +720,14 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
     let mut hosting_controls = Vec::new();
 
     let mut host =
-        |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
-            let ctrl = add_control(hwnd, class, text, style, x, y, w, h, id, font);
+        |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32, font: HFONT| -> HWND {
+            let ctrl = add_control(hwnd, class, text, style, x, y, w, h, id, font as HGDIOBJ);
             host_controls.push(ctrl);
             ctrl
         };
-
-    host(
-        "BUTTON",
-        "Play Local (single PC, 127.0.0.1 only)",
-        WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
-        20,
-        14,
-        560,
-        42,
-        ID_BTN_PLAY_LOCAL,
-    );
-    host(
-        "STATIC",
-        "Starts the servers and game client on this PC only; no LAN exposure and no firewall prompt.",
-        0,
-        20,
-        62,
-        560,
-        18,
-        0,
-    );
-
-    host(
-        "BUTTON",
-        "Host LAN Server",
-        BS_GROUPBOX as u32,
-        20,
-        88,
-        560,
-        182,
-        0,
-    );
-    host(
-        "STATIC",
-        "LAN IPv4 to advertise (pick an adapter or type):",
-        0,
-        36,
-        108,
-        420,
-        18,
-        0,
-    );
-    host(
-        "EDIT",
-        &detected,
-        WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-        36,
-        128,
-        220,
-        24,
-        ID_HOST_IP,
-    );
-    let adapter_combo = host(
-        "COMBOBOX",
-        "",
-        WS_TABSTOP | (CBS_DROPDOWNLIST as u32) | WS_VSCROLL,
-        264,
-        128,
-        300,
-        200,
-        ID_HOST_ADAPTER,
-    );
-    if !adapter_combo.is_null() {
-        for candidate in &candidates {
-            let label = wide(&candidate.label);
-            SendMessageW(adapter_combo, CB_ADDSTRING, 0, label.as_ptr() as isize);
-        }
-        if !candidates.is_empty() {
-            SendMessageW(adapter_combo, CB_SETCURSEL, 0, 0);
-        }
-    }
-    host(
-        "BUTTON",
-        "Save progress on this PC (SQLite, PERSIST=1)",
-        WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-        36,
-        160,
-        380,
-        22,
-        ID_PERSIST,
-    );
-    host(
-        "STATIC",
-        "Pre-TLS release: LAN traffic is unencrypted. Use PERSIST=0 unless you trust the network.",
-        0,
-        36,
-        184,
-        520,
-        18,
-        0,
-    );
-    host(
-        "BUTTON",
-        "Start Hosting LAN Server",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        36,
-        214,
-        200,
-        30,
-        ID_BTN_HOST,
-    );
-    let launch_btn = host(
-        "BUTTON",
-        "Launch game client on this PC",
-        WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-        248,
-        218,
-        300,
-        22,
-        ID_LAUNCH_CLIENT,
-    );
-    if !launch_btn.is_null() {
-        SendMessageW(launch_btn, BM_SETCHECK_MSG, BST_CHECKED_VALUE, 0);
-    }
-
-    host(
-        "BUTTON",
-        "Join LAN Server",
-        BS_GROUPBOX as u32,
-        20,
-        280,
-        560,
-        98,
-        0,
-    );
-    host(
-        "STATIC",
-        "Join a LAN host (IPv4 or hostname):",
-        0,
-        36,
-        300,
-        300,
-        18,
-        0,
-    );
-    host(
-        "EDIT",
-        "",
-        WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-        36,
-        322,
-        260,
-        24,
-        ID_JOIN_HOST,
-    );
-    host(
-        "BUTTON",
-        "Join LAN Server",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        308,
-        318,
-        200,
-        30,
-        ID_BTN_JOIN,
-    );
-
-    host(
-        "BUTTON",
-        "Advanced ports",
-        BS_GROUPBOX as u32,
-        20,
-        388,
-        560,
-        112,
-        0,
-    );
-    let port_fields = [
-        ("Login", ID_PORT_LOGIN, 36, 10000),
-        ("World", ID_PORT_WORLD, 156, 10001),
-        ("Game", ID_PORT_GAME, 276, 10003),
-        ("Patch", ID_PORT_PATCH, 396, 10002),
-    ];
-    for (label, id, x, default_port) in port_fields {
-        host("STATIC", label, 0, x, 410, 100, 18, 0);
-        host(
-            "EDIT",
-            &default_port.to_string(),
-            WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-            x,
-            430,
-            100,
-            24,
-            id,
-        );
-    }
-
-    host(
-        "BUTTON",
-        "Allow LAN Through Firewall",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        20,
-        516,
-        250,
-        30,
-        ID_BTN_FIREWALL,
-    );
-    host(
-        "BUTTON",
-        "Cancel",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        440,
-        516,
-        140,
-        30,
-        ID_BTN_CANCEL,
-    );
-
-    // Hosting view controls (hidden until local play or LAN hosting starts).
     let mut hosting =
-        |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
-            let ctrl = add_control(hwnd, class, text, style, x, y, w, h, id, font);
+        |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32, font: HFONT| -> HWND {
+            let ctrl = add_control(hwnd, class, text, style, x, y, w, h, id, font as HGDIOBJ);
             if !ctrl.is_null() {
                 ShowWindow(ctrl, SW_HIDE);
             }
@@ -577,106 +735,212 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
             ctrl
         };
 
-    let status_hwnd = hosting(
-        "STATIC",
-        "Starting local servers...",
-        0,
-        20,
-        16,
-        560,
-        44,
-        ID_STATUS,
+    // ----- main view controls -----
+    host(
+        "BUTTON",
+        "Play Solo",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        28,
+        122,
+        824,
+        86,
+        ID_BTN_PLAY_LOCAL,
+        fonts.button,
     );
+    host(
+        "EDIT",
+        &detected,
+        WS_TABSTOP | (ES_AUTOHSCROLL as u32),
+        50,
+        318,
+        212,
+        26,
+        ID_HOST_IP,
+        fonts.input,
+    );
+    host(
+        "BUTTON",
+        "Adapters",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        276,
+        312,
+        140,
+        38,
+        ID_HOST_ADAPTER,
+        fonts.button,
+    );
+    host(
+        "BUTTON",
+        "Store accounts & progress on this PC (SQLite)",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        44,
+        360,
+        344,
+        26,
+        ID_PERSIST,
+        fonts.body,
+    );
+    host(
+        "BUTTON",
+        "?",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        392,
+        360,
+        24,
+        26,
+        ID_BTN_ACCOUNT_HELP,
+        fonts.button,
+    );
+    host(
+        "BUTTON",
+        "Allow LAN Through Firewall",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        44,
+        396,
+        372,
+        36,
+        ID_BTN_FIREWALL,
+        fonts.button,
+    );
+    host(
+        "BUTTON",
+        "Start Hosting LAN Server",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        44,
+        442,
+        372,
+        40,
+        ID_BTN_HOST,
+        fonts.button,
+    );
+    let launch_btn = host(
+        "BUTTON",
+        "Launch game client",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        44,
+        490,
+        372,
+        24,
+        ID_LAUNCH_CLIENT,
+        fonts.body,
+    );
+    host(
+        "EDIT",
+        "",
+        WS_TABSTOP | (ES_AUTOHSCROLL as u32),
+        470,
+        306,
+        214,
+        26,
+        ID_JOIN_HOST,
+        fonts.input,
+    );
+    host(
+        "BUTTON",
+        "Join LAN Server",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        698,
+        300,
+        138,
+        38,
+        ID_BTN_JOIN,
+        fonts.button,
+    );
+    let port_fields = [
+        ("Login", ID_PORT_LOGIN, 464, 10000),
+        ("World", ID_PORT_WORLD, 559, 10001),
+        ("Game", ID_PORT_GAME, 654, 10003),
+        ("Patch", ID_PORT_PATCH, 749, 10002),
+    ];
+    for (_label, id, x, default_port) in port_fields {
+        host(
+            "EDIT",
+            &default_port.to_string(),
+            WS_TABSTOP | (ES_AUTOHSCROLL as u32),
+            x + 6,
+            461,
+            73,
+            26,
+            id,
+            fonts.input,
+        );
+    }
+    host(
+        "BUTTON",
+        "Close",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        746,
+        572,
+        106,
+        38,
+        ID_BTN_CANCEL,
+        fonts.button,
+    );
+
+    // ----- hosting view controls -----
     let log_hwnd = hosting(
         "EDIT",
         "",
-        WS_BORDER
-            | WS_VSCROLL
+        WS_VSCROLL
             | WS_HSCROLL
             | WS_TABSTOP
             | (ES_MULTILINE as u32)
             | (ES_READONLY as u32)
             | (ES_AUTOVSCROLL as u32)
             | (ES_AUTOHSCROLL as u32),
-        20,
-        68,
-        560,
-        310,
+        44,
+        212,
+        792,
+        304,
         ID_LOG,
+        fonts.log,
     );
     if !log_hwnd.is_null() {
         SendMessageW(log_hwnd, EM_SETLIMITTEXT_MSG, 1_000_000, 0);
-        // Monospace log pane (the rest of the dialog keeps the UI font).
-        let face = wide("Consolas");
-        let mono = CreateFontW(
-            -13,
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (FIXED_PITCH | FF_MODERN) as u32,
-            face.as_ptr(),
-        );
-        if !mono.is_null() {
-            SendMessageW(log_hwnd, WM_SETFONT, mono as usize, 1);
-        }
     }
-    hosting(
-        "STATIC",
-        "Servers keep running independently of the game client. Closing this window stops them. Logs are saved to logs\\server.log (rotated).",
-        0,
-        20,
-        382,
-        560,
-        32,
-        ID_HINT,
-    );
     let launch_hosted_btn = hosting(
         "BUTTON",
-        "Launch game client",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        20,
-        424,
-        170,
-        32,
+        "Launch Game Client",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        28,
+        544,
+        180,
+        42,
         ID_BTN_LAUNCH_HOSTED,
+        fonts.button,
     );
     let dalctl_btn = hosting(
         "BUTTON",
         "Open dalctl Console",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        200,
-        424,
-        180,
-        32,
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        220,
+        544,
+        196,
+        42,
         ID_BTN_DALCTL,
-    );
-    let close_btn = hosting(
-        "BUTTON",
-        "Stop hosting",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        440,
-        424,
-        140,
-        32,
-        ID_BTN_CLOSE_HOSTING,
+        fonts.button,
     );
     hosting(
         "BUTTON",
         "Allow LAN Through Firewall",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        20,
-        468,
-        240,
-        30,
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        428,
+        544,
+        232,
+        42,
         ID_BTN_FIREWALL_HOSTING,
+        fonts.button,
+    );
+    let close_btn = hosting(
+        "BUTTON",
+        "Stop Hosting",
+        WS_TABSTOP | (BS_OWNERDRAW as u32),
+        674,
+        544,
+        178,
+        42,
+        ID_BTN_CLOSE_HOSTING,
+        fonts.button,
     );
     if !dalctl_btn.is_null() {
         EnableWindow(dalctl_btn, 0);
@@ -689,19 +953,303 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         host_controls,
         hosting_controls,
         log_hwnd,
-        status_hwnd,
         dalctl_btn,
         launch_btn,
         launch_hosted_btn,
         close_btn,
+        theme,
     })
 }
 
+fn set_ui_status(ui: &mut UiState, text: String) {
+    ui.status_text = text;
+}
+
+unsafe fn paint_launcher(_hwnd: HWND, hdc: HDC, ui: &UiState) {
+    let Some(theme) = ui.theme else {
+        return;
+    };
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(_hwnd, &mut client);
+    // Guaranteed opaque base fill before GDI+ draws the gradient.
+    FillRect(hdc, &client, theme.bg_brush);
+    let cw = (client.right - client.left).max(CLIENT_W);
+    let ch = (client.bottom - client.top).max(CLIENT_H);
+    let rect = Rect { X: 0, Y: 0, Width: cw, Height: ch };
+    let mut bg: *mut GpLineGradient = std::ptr::null_mut();
+    if GdipCreateLineBrushFromRectI(
+        &rect,
+        BG_TOP,
+        BG_BOT,
+        LinearGradientModeVertical,
+        WrapModeTile,
+        &mut bg,
+    ) == 0
+    {
+        GdipFillRectangleI(g, bg as *mut GpBrush, 0, 0, cw, ch);
+        GdipDeleteBrush(bg as *mut GpBrush);
+    }
+    // Header branding
+    draw_bitmap_in(g, theme.logo, 28, 16, 330, 89);
+    draw_text_gdi(
+        hdc,
+        "LOCAL PLAY / LAN HOSTING",
+        theme.fonts.small,
+        TEXT_DIM,
+        620,
+        42,
+        232,
+        18,
+        DT_RIGHT | DT_SINGLELINE,
+    );
+    draw_text_gdi(
+        hdc,
+        "Darkness and Light Unofficial Community Preservation Project",
+        theme.fonts.small,
+        TEXT_DIM,
+        470,
+        62,
+        382,
+        18,
+        DT_RIGHT | DT_SINGLELINE,
+    );
+
+    let fonts = theme.fonts;
+    if !ui.hosting {
+        // Cards
+        gp_round_rect(g, 28, 224, 404, 302, 12, CARD, CARD, BORDER);
+        gp_round_rect(g, 448, 224, 404, 146, 12, CARD, CARD, BORDER);
+        gp_round_rect(g, 448, 380, 404, 146, 12, CARD, CARD, BORDER);
+
+        // Host card text
+        draw_text_gdi(hdc, "Host a LAN Server", fonts.h2, TEXT, 44, 236, 360, 26, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "Play together on your local network.", fonts.small, TEXT_MUTED, 44, 264, 360, 18, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "LAN IP to advertise:", fonts.small, TEXT_MUTED, 44, 290, 220, 18, DT_LEFT | DT_SINGLELINE);
+        gp_round_rect(g, 44, 312, 224, 38, 8, FIELD_BG, FIELD_BG, BORDER);
+
+        // Join card text
+        draw_text_gdi(hdc, "Join a LAN Server", fonts.h2, TEXT, 464, 236, 360, 26, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "Connect to a friend's hosted game.", fonts.small, TEXT_MUTED, 464, 264, 360, 18, DT_LEFT | DT_SINGLELINE);
+        gp_round_rect(g, 464, 300, 226, 38, 8, FIELD_BG, FIELD_BG, BORDER);
+        draw_text_gdi(hdc, "Enter the host's IPv4 address or hostname.", fonts.small, TEXT_DIM, 464, 344, 372, 18, DT_LEFT | DT_SINGLELINE);
+
+        // Advanced card text
+        draw_text_gdi(hdc, "Advanced Ports", fonts.h2, TEXT, 464, 394, 360, 26, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "Login", fonts.small, TEXT_MUTED, 464, 438, 85, 16, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "World", fonts.small, TEXT_MUTED, 559, 438, 85, 16, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "Game", fonts.small, TEXT_MUTED, 654, 438, 85, 16, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(hdc, "Patch", fonts.small, TEXT_MUTED, 749, 438, 85, 16, DT_LEFT | DT_SINGLELINE);
+        for x in [464, 559, 654, 749] {
+            gp_round_rect(g, x, 456, 85, 36, 8, FIELD_BG, FIELD_BG, BORDER);
+        }
+        draw_text_gdi(hdc, "Change only if a port is already in use.", fonts.small, TEXT_DIM, 464, 500, 372, 16, DT_LEFT | DT_SINGLELINE);
+
+        // Footer
+        draw_text_gdi(
+            hdc,
+            "Pre-TLS release: LAN traffic is unencrypted. Logs: logs\\server.log",
+            fonts.small,
+            TEXT_DIM,
+            28,
+            582,
+            690,
+            22,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        // Status card
+        gp_round_rect(g, 28, 124, 824, 64, 12, CARD, CARD, BORDER);
+        let mut lines = ui.status_text.lines();
+        let first = lines.next().unwrap_or("Starting local servers...");
+        draw_text_gdi(hdc, first, fonts.button, TEXT, 44, 136, 792, 22, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let second = lines.next().unwrap_or("");
+        if !second.is_empty() {
+            draw_text_gdi(hdc, second, fonts.small, TEXT_MUTED, 44, 158, 792, 18, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        // Log card
+        gp_round_rect(g, 28, 196, 824, 336, 12, CARD, CARD, BORDER);
+        gp_round_rect(g, 40, 208, 800, 312, 8, LOG_BG, LOG_BG, BORDER_SOFT);
+
+        // Footer: when SQLite persistence is on, point the host at the account
+        // creation command (accounts live in the database, not in-memory).
+        let footer = if ui.hosting_persist {
+            "SQLite accounts; open dalctl console and run: login create_user <username> <password>"
+        } else {
+            "The game client can be exited and relaunched while the servers keep running."
+        };
+        draw_text_gdi(
+            hdc,
+            footer,
+            fonts.small,
+            TEXT_DIM,
+            28,
+            600,
+            824,
+            20,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+    GdipDeleteGraphics(g);
+}
+
+unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT) {
+    let id = item.CtlID as i32;
+    let hdc = item.hDC;
+    // Use the control's full client rect (0,0,w,h) rather than trusting the
+    // item rect origin; this prevents unpainted top/left strips on first paint.
+    let mut client_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(item.hwndItem, &mut client_rc);
+    let (x, y, w, h) = if client_rc.right > 0 && client_rc.bottom > 0 {
+        (0, 0, client_rc.right, client_rc.bottom)
+    } else {
+        let rc = item.rcItem;
+        (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    };
+    let Some(theme) = UI_STATE.with(|s| s.borrow().theme) else {
+        return;
+    };
+    let fonts = theme.fonts;
+    let disabled = (item.itemState & (ODS_DISABLED | ODS_GRAYED)) != 0;
+    let pressed = (item.itemState & ODS_SELECTED) != 0;
+    // Opaque, pixel-aligned GDI fill first so no light system background can
+    // show through the top/left edge on the very first paint.
+    let base_brush = match id {
+        ID_BTN_PLAY_LOCAL => theme.hero_brush,
+        ID_PERSIST
+        | ID_LAUNCH_CLIENT
+        | ID_BTN_ACCOUNT_HELP
+        | ID_BTN_HOST
+        | ID_BTN_JOIN
+        | ID_HOST_ADAPTER
+        | ID_BTN_FIREWALL => theme.card_brush,
+        _ => theme.bg_brush,
+    };
+    let fill_rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    FillRect(hdc, &fill_rc, base_brush);
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+
+    // Checkboxes are owner-drawn buttons with manual check state.
+    if id == ID_PERSIST || id == ID_LAUNCH_CLIENT {
+        let checked = UI_STATE.with(|s| {
+            let ui = s.borrow();
+            if id == ID_PERSIST { ui.persist_checked } else { ui.launch_client_checked }
+        });
+        let box_size = 18;
+        let by = y + (h - box_size) / 2;
+        let bx = x + 1;
+        let (fill, border) = if disabled {
+            (argb(30, 38, 50), argb(55, 68, 86))
+        } else if checked {
+            (argb(42, 104, 154), ACCENT_CYAN)
+        } else {
+            (FIELD_BG, BORDER)
+        };
+        gp_round_rect(g, bx, by, box_size, box_size, 3, fill, fill, border);
+        if checked && !disabled {
+            let mut pen: *mut GpPen = std::ptr::null_mut();
+            if GdipCreatePen1(0xFFFFFFFF, 2.0, UnitPixel, &mut pen) == 0 {
+                GdipDrawLineI(g, pen, bx + 4, by + 9, bx + 8, by + 13);
+                GdipDrawLineI(g, pen, bx + 8, by + 13, bx + 14, by + 5);
+                GdipDeletePen(pen);
+            }
+        }
+        let text = control_text(item.hwndItem);
+        let color = if disabled { argb(96, 108, 124) } else { TEXT };
+        draw_text_gdi(
+            hdc,
+            &text,
+            fonts.body,
+            color,
+            x + 28,
+            y,
+            w - 28,
+            h,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        GdipDeleteGraphics(g);
+        return;
+    }
+
+    let (top, bottom, border, text_color, text) = match id {
+        ID_BTN_PLAY_LOCAL => {
+            if pressed {
+                (argb(24, 64, 100), argb(12, 34, 58), BTN_HERO_BORDER, TEXT, String::new())
+            } else {
+                (BTN_HERO_TOP, BTN_HERO_BOT, BTN_HERO_BORDER, TEXT, String::new())
+            }
+        }
+        ID_BTN_HOST => (BTN_GOLD_TOP, BTN_GOLD_BOT, BTN_GOLD_BORDER, argb(28, 21, 10), control_text(item.hwndItem)),
+        ID_BTN_JOIN | ID_BTN_LAUNCH_HOSTED => (BTN_BLUE_TOP, BTN_BLUE_BOT, BTN_BLUE_BORDER, TEXT, control_text(item.hwndItem)),
+        ID_BTN_CLOSE_HOSTING => (BTN_DANGER_TOP, BTN_DANGER_BOT, BTN_DANGER_BORDER, TEXT, control_text(item.hwndItem)),
+        _ => (BTN_DARK_TOP, BTN_DARK_BOT, BTN_DARK_BORDER, TEXT, control_text(item.hwndItem)),
+    };
+    let (top, bottom, border, text_color) = if disabled {
+        (
+            argb(31, 37, 47),
+            argb(24, 29, 37),
+            argb(46, 56, 70),
+            argb(96, 108, 124),
+        )
+    } else if pressed {
+        (bottom, top, border, text_color)
+    } else {
+        (top, bottom, border, text_color)
+    };
+    // Draw the rounded surface (only the inner card/window fill is needed now
+    // that the base FillRect covered the full control client area).
+    gp_round_rect(g, x + 1, y + 1, w - 2, h - 2, 6, top, bottom, border);
+
+    if id == ID_BTN_PLAY_LOCAL {
+        let icon = theme.icon_local;
+        draw_bitmap_in(g, icon, x + 22, y + (h - 56) / 2, 56, 56);
+        draw_text_gdi(hdc, "Play Solo", fonts.hero_title, TEXT, x + 96, y + 12, 420, 36, DT_LEFT | DT_SINGLELINE);
+        draw_text_gdi(
+            hdc,
+            "Single PC  |  127.0.0.1 only  |  no firewall prompts  |  no persistence",
+            fonts.hero_sub,
+            argb(184, 220, 242),
+            x + 98,
+            y + 50,
+            520,
+            22,
+            DT_LEFT | DT_SINGLELINE,
+        );
+    } else {
+        if id == ID_HOST_ADAPTER {
+            draw_text_center(hdc, &format!("{text}  v"), fonts.button, text_color, x, y, w, h);
+        } else {
+            draw_text_center(hdc, &text, fonts.button, text_color, x, y, w, h);
+        }
+    }
+    if (item.itemState & ODS_FOCUS) != 0 && !disabled {
+        // Subtle keyboard focus outline.
+        gp_round_rect(g, x + 4, y + 4, w - 8, h - 8, 5, 0, 0, argb(150, 200, 235));
+    }
+    GdipDeleteGraphics(g);
+}
+
 fn show_local_dialog(root: &Path) -> Result<Option<Outcome>, String> {
-    let created = unsafe { create_local_window()? };
+    let created = unsafe { create_local_window(root)? };
+    let existing_db = root
+        .join("data")
+        .join("dal.sqlite")
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
     UI_STATE.with(|state| {
         let mut s = state.borrow_mut();
         s.root = root.to_path_buf();
+        s.hwnd = created.hwnd;
         s.outcome = None;
         s.hosting = false;
         s.window_closing = false;
@@ -712,12 +1260,21 @@ fn show_local_dialog(root: &Path) -> Result<Option<Outcome>, String> {
         s.log_lines = 0;
         s.lan_candidates = created.lan_candidates;
         s.log_hwnd = created.log_hwnd;
-        s.status_hwnd = created.status_hwnd;
+        s.status_text = String::new();
+        s.theme = Some(created.theme);
+        s.persist_checked = existing_db;
+        s.launch_client_checked = true;
+        s.hosting_persist = false;
         s.dalctl_btn = created.dalctl_btn;
         s.launch_btn = created.launch_btn;
         s.launch_hosted_btn = created.launch_hosted_btn;
         s.close_btn = created.close_btn;
     });
+    if !created.hwnd.is_null() {
+        unsafe {
+            InvalidateRect(created.hwnd, std::ptr::null_mut(), 0);
+        }
+    }
     unsafe {
         SetTimer(created.hwnd, TIMER_ID, 100, None);
         let mut msg: MSG = std::mem::zeroed();
@@ -733,20 +1290,20 @@ fn show_local_dialog(root: &Path) -> Result<Option<Outcome>, String> {
     Ok(UI_STATE.with(|state| state.borrow_mut().outcome.take()))
 }
 
-unsafe fn append_log_line(hwnd_log: HWND, line: &str, ui: &mut UiState) {
+unsafe fn append_log_line(hwnd_log: HWND, line: &str, mut log_lines: usize) -> usize {
     if hwnd_log.is_null() {
-        return;
+        return log_lines;
     }
-    if ui.log_lines >= MAX_LOG_LINES {
+    if log_lines >= MAX_LOG_LINES {
         let notice = wide("--- earlier log lines trimmed ---\r\n");
         SetWindowTextW(hwnd_log, notice.as_ptr());
-        ui.log_lines = 1;
+        log_lines = 1;
     }
     let text = wide(&format!("{line}\r\n"));
     let len = GetWindowTextLengthW(hwnd_log).max(0) as usize;
     SendMessageW(hwnd_log, EM_SETSEL_MSG, len, len as isize);
     SendMessageW(hwnd_log, EM_REPLACESEL_MSG, 0, text.as_ptr() as isize);
-    ui.log_lines += 1;
+    log_lines + 1
 }
 
 unsafe fn stop_attach_console(ui: &mut UiState) {
@@ -761,16 +1318,6 @@ unsafe fn stop_attach_console(ui: &mut UiState) {
     }
 }
 
-unsafe fn check_attach_console(ui: &mut UiState) {
-    if !ui.attach_proc.is_null() && WaitForSingleObject(ui.attach_proc, 0) == WAIT_OBJECT_0 {
-        CloseHandle(ui.attach_proc);
-        ui.attach_proc = std::ptr::null_mut();
-        if !ui.dalctl_btn.is_null() {
-            EnableWindow(ui.dalctl_btn, 1);
-        }
-    }
-}
-
 fn spawn_attach_console(root: &Path) -> Result<HANDLE, String> {
     let exe = root.join("server").join("dalctl.exe");
     if !exe.is_file() {
@@ -778,7 +1325,7 @@ fn spawn_attach_console(root: &Path) -> Result<HANDLE, String> {
     }
     let exe_w = wide(&exe.to_string_lossy());
     let params = format!(
-        "\"{}\" attach --login 127.0.0.1:11000 --world 127.0.0.1:11001 --game 127.0.0.1:11003",
+        "\"{}\" attach --login 127.0.0.1:11000 --world 127.0.0.1:11001 --game 127.0.0.1:11003 --patch 127.0.0.1:11002",
         exe.to_string_lossy()
     );
     let mut cmdline = wide(&params);
@@ -827,10 +1374,10 @@ unsafe fn start_hosting(hwnd: HWND) {
             return;
         }
     };
-    let checked = SendMessageW(GetDlgItem(hwnd, ID_PERSIST), BM_GETCHECK_VALUE, 0, 0);
-    let persist = checked as usize == BST_CHECKED_VALUE;
-    let launch_checked = SendMessageW(GetDlgItem(hwnd, ID_LAUNCH_CLIENT), BM_GETCHECK_VALUE, 0, 0);
-    let launch_client = launch_checked as usize == BST_CHECKED_VALUE;
+    let (persist, launch_client) = UI_STATE.with(|state| {
+        let ui = state.borrow();
+        (ui.persist_checked, ui.launch_client_checked)
+    });
     start_hosting_session(hwnd, &ip, ports, persist, launch_client, false);
 }
 
@@ -842,9 +1389,9 @@ unsafe fn start_local(hwnd: HWND) {
             return;
         }
     };
-    let checked = SendMessageW(GetDlgItem(hwnd, ID_PERSIST), BM_GETCHECK_VALUE, 0, 0);
-    let persist = checked as usize == BST_CHECKED_VALUE;
-    start_hosting_session(hwnd, "127.0.0.1", ports, persist, true, true);
+    // Play Solo is always an ephemeral in-memory run (PERSIST=0), regardless
+    // of the SQLite checkbox state.
+    start_hosting_session(hwnd, "127.0.0.1", ports, false, true, true);
 }
 
 unsafe fn start_hosting_session(
@@ -878,84 +1425,110 @@ unsafe fn start_hosting_session(
     });
 
     let base = base_status(ip, &ports, persist, local_only);
-    UI_STATE.with(|state| {
-        let mut ui = state.borrow_mut();
-        ui.host_session = Some(HostSession {
-            shared,
-            thread: Some(thread),
+    let (host_controls, hosting_controls, hwnd_main, log_hwnd, dalctl_btn, launch_hosted_btn, close_btn) =
+        UI_STATE.with(|state| {
+            let mut ui = state.borrow_mut();
+            ui.host_session = Some(HostSession {
+                shared,
+                thread: Some(thread),
+            });
+            ui.hosting = true;
+            ui.window_closing = false;
+            ui.log_lines = 0;
+            ui.hosting_persist = persist;
+            set_ui_status(&mut ui, format!("{base}\r\nStarting local servers..."));
+            (
+                ui.host_controls.clone(),
+                ui.hosting_controls.clone(),
+                ui.hwnd,
+                ui.log_hwnd,
+                ui.dalctl_btn,
+                ui.launch_hosted_btn,
+                ui.close_btn,
+            )
         });
-        ui.hosting = true;
-        ui.window_closing = false;
-        ui.log_lines = 0;
-        for ctrl in &ui.host_controls {
+    unsafe {
+        for ctrl in &host_controls {
             ShowWindow(*ctrl, SW_HIDE);
         }
-        for ctrl in &ui.hosting_controls {
+        for ctrl in &hosting_controls {
             ShowWindow(*ctrl, SW_SHOW);
         }
-        if !ui.log_hwnd.is_null() {
-            SetWindowTextW(ui.log_hwnd, wide("").as_ptr());
+        if !log_hwnd.is_null() {
+            SetWindowTextW(log_hwnd, wide("").as_ptr());
         }
-        if !ui.status_hwnd.is_null() {
-            SetWindowTextW(
-                ui.status_hwnd,
-                wide(&format!("{base}\r\nStarting local servers...")).as_ptr(),
-            );
+        if !dalctl_btn.is_null() {
+            EnableWindow(dalctl_btn, 0);
         }
-        if !ui.dalctl_btn.is_null() {
-            EnableWindow(ui.dalctl_btn, 0);
+        if !launch_hosted_btn.is_null() {
+            EnableWindow(launch_hosted_btn, 1);
         }
-        if !ui.launch_hosted_btn.is_null() {
-            EnableWindow(ui.launch_hosted_btn, 1);
+        if !close_btn.is_null() {
+            EnableWindow(close_btn, 1);
         }
-        if !ui.close_btn.is_null() {
-            EnableWindow(ui.close_btn, 1);
+        if !hwnd_main.is_null() {
+            InvalidateRect(hwnd_main, std::ptr::null_mut(), 0);
         }
-    });
+    }
 }
 
 fn base_status(lan_ip: &str, ports: &Ports, persist: bool, local_only: bool) -> String {
     format!(
-        "{} on {lan_ip}  (login {}, world {}, game {}, patch {})  {}",
-        if local_only {
-            "Local only (loopback, nobody can join)"
-        } else {
-            "Hosting"
-        },
+        "{} on {lan_ip}  |  ports {} / {} / {} / {}  |  {}",
+        if local_only { "Local only" } else { "Hosting" },
         ports.login,
         ports.world,
         ports.game,
         ports.patch,
-        if persist {
-            "PERSIST=1 (SQLite)"
-        } else {
-            "PERSIST=0 (in-memory)"
-        }
+        if persist { "SQLite persistence" } else { "in-memory" }
     )
 }
 
 fn handle_host_stopped(hwnd: HWND, error: Option<String>) {
-    let (session, closing) = UI_STATE.with(|state| {
-        let mut ui = state.borrow_mut();
-        let session = ui.host_session.take();
-        let closing = ui.window_closing;
-        unsafe {
-            stop_attach_console(&mut ui);
-            for ctrl in &ui.host_controls {
-                ShowWindow(*ctrl, SW_SHOW);
-            }
-            for ctrl in &ui.hosting_controls {
-                ShowWindow(*ctrl, SW_HIDE);
-            }
-            if !ui.log_hwnd.is_null() {
-                SetWindowTextW(ui.log_hwnd, wide("").as_ptr());
-            }
+    let (session, closing, host_controls, hosting_controls, hwnd_main, log_hwnd, attach, dalctl_btn) =
+        UI_STATE.with(|state| {
+            let mut ui = state.borrow_mut();
+            let session = ui.host_session.take();
+            let closing = ui.window_closing;
+            let attach = std::mem::replace(&mut ui.attach_proc, std::ptr::null_mut());
+            ui.hosting = false;
+            ui.window_closing = false;
+            ui.log_lines = 0;
+            ui.hosting_persist = false;
+            ui.status_text.clear();
+            (
+                session,
+                closing,
+                ui.host_controls.clone(),
+                ui.hosting_controls.clone(),
+                ui.hwnd,
+                ui.log_hwnd,
+                attach,
+                ui.dalctl_btn,
+            )
+        });
+    unsafe {
+        if !attach.is_null() {
+            let _ = TerminateProcess(attach, 1);
+            let _ = WaitForSingleObject(attach, 1000);
+            CloseHandle(attach);
         }
-        ui.hosting = false;
-        ui.window_closing = false;
-        ui.log_lines = 0;
-        (session, closing)
-    });
+        if !dalctl_btn.is_null() {
+            EnableWindow(dalctl_btn, 0);
+        }
+        for ctrl in &host_controls {
+            ShowWindow(*ctrl, SW_SHOW);
+        }
+        for ctrl in &hosting_controls {
+            ShowWindow(*ctrl, SW_HIDE);
+        }
+        if !log_hwnd.is_null() {
+            SetWindowTextW(log_hwnd, wide("").as_ptr());
+        }
+        if !hwnd_main.is_null() {
+            InvalidateRect(hwnd_main, std::ptr::null_mut(), 0);
+        }
+    }
     if let Some(session) = session {
         if let Some(thread) = session.thread {
             let _ = thread.join();
@@ -998,34 +1571,42 @@ unsafe fn process_ui_events(hwnd: HWND) {
         }
         for event in events {
             match event {
-                HostEvent::Log(line) => UI_STATE.with(|state| {
-                    let mut ui = state.borrow_mut();
-                    let hwnd_log = ui.log_hwnd;
+                HostEvent::Log(line) => {
+                    let (hwnd_log, log_lines) = UI_STATE.with(|state| {
+                        let ui = state.borrow();
+                        (ui.log_hwnd, ui.log_lines)
+                    });
+                    let new_count = unsafe { append_log_line(hwnd_log, &line, log_lines) };
+                    UI_STATE.with(|state| {
+                        state.borrow_mut().log_lines = new_count;
+                    });
+                }
+                HostEvent::Status(text) => {
+                    let hwnd_main = UI_STATE.with(|state| {
+                        let mut ui = state.borrow_mut();
+                        set_ui_status(&mut ui, text);
+                        ui.hwnd
+                    });
+                    if !hwnd_main.is_null() {
+                        unsafe {
+                            InvalidateRect(hwnd_main, std::ptr::null_mut(), 0);
+                        }
+                    }
+                }
+                HostEvent::Ready => {
+                    let (dalctl_btn, launch_btn) = UI_STATE.with(|state| {
+                        let ui = state.borrow();
+                        (ui.dalctl_btn, ui.launch_hosted_btn)
+                    });
                     unsafe {
-                        append_log_line(hwnd_log, &line, &mut ui);
-                    }
-                }),
-                HostEvent::Status(text) => UI_STATE.with(|state| {
-                    let ui = state.borrow();
-                    if !ui.status_hwnd.is_null() {
-                        unsafe {
-                            SetWindowTextW(ui.status_hwnd, wide(&text).as_ptr());
+                        if !dalctl_btn.is_null() {
+                            EnableWindow(dalctl_btn, 1);
+                        }
+                        if !launch_btn.is_null() {
+                            EnableWindow(launch_btn, 1);
                         }
                     }
-                }),
-                HostEvent::Ready => UI_STATE.with(|state| {
-                    let ui = state.borrow();
-                    if !ui.dalctl_btn.is_null() {
-                        unsafe {
-                            EnableWindow(ui.dalctl_btn, 1);
-                        }
-                    }
-                    if !ui.launch_hosted_btn.is_null() {
-                        unsafe {
-                            EnableWindow(ui.launch_hosted_btn, 1);
-                        }
-                    }
-                }),
+                }
                 HostEvent::Stopped(error) => {
                     handle_host_stopped(hwnd, error);
                     break;
@@ -1033,47 +1614,104 @@ unsafe fn process_ui_events(hwnd: HWND) {
             }
         }
     }
-    let client_running = UI_STATE.with(|state| {
-        state.borrow().host_session.as_ref().map(|session| {
-            session.shared.client_running.load(Ordering::SeqCst)
-        })
+    let (client_running, attach_proc, dalctl_btn, launch_btn) = UI_STATE.with(|state| {
+        let ui = state.borrow();
+        let running = ui
+            .host_session
+            .as_ref()
+            .map(|session| session.shared.client_running.load(Ordering::SeqCst));
+        (running, ui.attach_proc, ui.dalctl_btn, ui.launch_hosted_btn)
     });
-    UI_STATE.with(|state| {
-        let mut ui = state.borrow_mut();
-        unsafe {
-            check_attach_console(&mut ui);
-            if let Some(running) = client_running {
-                if !ui.launch_hosted_btn.is_null() {
-                    EnableWindow(ui.launch_hosted_btn, if running { 0 } else { 1 });
-                }
+    unsafe {
+        if !attach_proc.is_null() && WaitForSingleObject(attach_proc, 0) == WAIT_OBJECT_0 {
+            CloseHandle(attach_proc);
+            let btn = UI_STATE.with(|state| {
+                let mut ui = state.borrow_mut();
+                ui.attach_proc = std::ptr::null_mut();
+                ui.dalctl_btn
+            });
+            if !btn.is_null() {
+                EnableWindow(btn, 1);
             }
         }
-    });
+        if let Some(running) = client_running {
+            if !launch_btn.is_null() {
+                EnableWindow(launch_btn, if running { 0 } else { 1 });
+            }
+        }
+    }
+    let _ = (dalctl_btn, hwnd);
+}
+
+unsafe fn show_adapter_menu(hwnd: HWND) {
+    let candidates = UI_STATE.with(|state| state.borrow().lan_candidates.clone());
+    if candidates.is_empty() {
+        message_box(
+            hwnd,
+            "No LAN IPv4 adapters were detected. Type the host IP address manually.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    for (index, candidate) in candidates.iter().enumerate() {
+        let label = wide(&format!("{}  —  {}", candidate.ip, candidate.label));
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            (ID_ADAPTER_MENU_BASE + index as u32) as usize,
+            label.as_ptr(),
+        );
+    }
+    let btn = GetDlgItem(hwnd, ID_HOST_ADAPTER);
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(btn, &mut rc);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+        rc.left,
+        rc.bottom,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+    if cmd >= ID_ADAPTER_MENU_BASE as i32 {
+        let index = (cmd - ID_ADAPTER_MENU_BASE as i32) as usize;
+        if let Some(candidate) = candidates.get(index) {
+            let edit = GetDlgItem(hwnd, ID_HOST_IP);
+            let text = wide(&candidate.ip);
+            SetWindowTextW(edit, text.as_ptr());
+        }
+    }
 }
 
 unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) {
     let id = (wparam & 0xffff) as i32;
     let code = ((wparam >> 16) & 0xffff) as u32;
-    if id == ID_HOST_ADAPTER && code == CBN_SELCHANGE {
-        let combo = GetDlgItem(hwnd, ID_HOST_ADAPTER);
-        let index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-        if index >= 0 {
-            let ip = UI_STATE.with(|state| {
-                state
-                    .borrow()
-                    .lan_candidates
-                    .get(index as usize)
-                    .map(|c| c.ip.clone())
-            });
-            if let Some(ip) = ip {
-                let edit = GetDlgItem(hwnd, ID_HOST_IP);
-                let text = wide(&ip);
-                SetWindowTextW(edit, text.as_ptr());
-            }
-        }
+    if code != BN_CLICKED {
         return;
     }
-    if code != BN_CLICKED {
+    if id == ID_HOST_ADAPTER {
+        show_adapter_menu(hwnd);
+        return;
+    }
+    if id == ID_PERSIST || id == ID_LAUNCH_CLIENT {
+        let ctrl = GetDlgItem(hwnd, id);
+        UI_STATE.with(|state| {
+            let mut ui = state.borrow_mut();
+            if id == ID_PERSIST {
+                ui.persist_checked = !ui.persist_checked;
+            } else {
+                ui.launch_client_checked = !ui.launch_client_checked;
+            }
+        });
+        if !ctrl.is_null() {
+            InvalidateRect(ctrl, std::ptr::null_mut(), 0);
+        }
         return;
     }
     match id {
@@ -1092,6 +1730,20 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) {
                     }
                 }
             });
+        }
+        ID_BTN_ACCOUNT_HELP => {
+            message_box_titled(
+                hwnd,
+                "DAL Restored - SQLite Help",
+                "Storing accounts and progress in SQLite (PERSIST=1) makes the server enforce proper login checks. You'll have to use admin commands to create player accounts first. Start hosting, click \"Open dalctl Console\", and type:\n\n\
+                 login create_user <username> <password>\n\n\
+                 Additional player account commands:\n\n\
+                 login set_password <username> <password>\n\
+                 login delete_user <username>\n\
+                 login list_users\n\n\
+                 Without SQLite (PERSIST=0), any username/password is accepted and accounts/progress are discarded when hosting stops.",
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
         ID_BTN_HOST => {
             start_hosting(hwnd);
@@ -1145,13 +1797,16 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) {
             }
             let root = UI_STATE.with(|state| state.borrow().root.clone());
             match spawn_attach_console(&root) {
-                Ok(handle) => UI_STATE.with(|state| {
-                    let mut ui = state.borrow_mut();
-                    ui.attach_proc = handle;
-                    if !ui.dalctl_btn.is_null() {
-                        EnableWindow(ui.dalctl_btn, 0);
+                Ok(handle) => {
+                    let btn = UI_STATE.with(|state| {
+                        let mut ui = state.borrow_mut();
+                        ui.attach_proc = handle;
+                        ui.dalctl_btn
+                    });
+                    if !btn.is_null() {
+                        EnableWindow(btn, 0);
                     }
-                }),
+                }
                 Err(e) => message_box(hwnd, &e, MB_OK | MB_ICONERROR),
             }
         }
@@ -1171,20 +1826,24 @@ unsafe fn stop_hosting(hwnd: HWND) {
         return;
     }
     log_line(&root, "hosting stop requested by user");
-    UI_STATE.with(|state| {
-        let ui = state.borrow();
+    let (hwnd_main, controls) = UI_STATE.with(|state| {
+        let mut ui = state.borrow_mut();
         if let Some(session) = &ui.host_session {
             session.shared.stop.store(true, Ordering::SeqCst);
         }
-        if !ui.status_hwnd.is_null() {
-            SetWindowTextW(ui.status_hwnd, wide("Stopping local servers...").as_ptr());
-        }
-        for ctrl in [ui.close_btn, ui.dalctl_btn, ui.launch_hosted_btn] {
+        set_ui_status(&mut ui, "Stopping local servers...".to_string());
+        (ui.hwnd, [ui.close_btn, ui.dalctl_btn, ui.launch_hosted_btn])
+    });
+    unsafe {
+        for ctrl in controls {
             if !ctrl.is_null() {
                 EnableWindow(ctrl, 0);
             }
         }
-    });
+        if !hwnd_main.is_null() {
+            InvalidateRect(hwnd_main, std::ptr::null_mut(), 0);
+        }
+    }
     let _ = hwnd;
 }
 
@@ -1201,7 +1860,7 @@ unsafe fn handle_window_close(hwnd: HWND) {
     }
     let answer = MessageBoxW(
         hwnd,
-        wide("Stop hosting and disconnect all players?").as_ptr(),
+        wide("Stop Hosting and disconnect all players?").as_ptr(),
         wide("DAL Restored").as_ptr(),
         MB_YESNO | MB_ICONQUESTION,
     );
@@ -1209,22 +1868,26 @@ unsafe fn handle_window_close(hwnd: HWND) {
         return;
     }
     log_line(&root, "hosting close requested by user");
-    UI_STATE.with(|state| {
+    let (hwnd_main, close_btn, dalctl_btn) = UI_STATE.with(|state| {
         let mut ui = state.borrow_mut();
         ui.window_closing = true;
         if let Some(session) = &ui.host_session {
             session.shared.stop.store(true, Ordering::SeqCst);
         }
-        if !ui.status_hwnd.is_null() {
-            SetWindowTextW(ui.status_hwnd, wide("Stopping local servers...").as_ptr());
-        }
-        if !ui.close_btn.is_null() {
-            EnableWindow(ui.close_btn, 0);
-        }
-        if !ui.dalctl_btn.is_null() {
-            EnableWindow(ui.dalctl_btn, 0);
-        }
+        set_ui_status(&mut ui, "Stopping local servers...".to_string());
+        (ui.hwnd, ui.close_btn, ui.dalctl_btn)
     });
+    unsafe {
+        if !close_btn.is_null() {
+            EnableWindow(close_btn, 0);
+        }
+        if !dalctl_btn.is_null() {
+            EnableWindow(dalctl_btn, 0);
+        }
+        if !hwnd_main.is_null() {
+            InvalidateRect(hwnd_main, std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1237,6 +1900,78 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             handle_command(hwnd, wparam);
             0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            UI_STATE.with(|state| {
+                let ui = state.borrow();
+                unsafe {
+                    paint_launcher(hwnd, hdc, &ui);
+                }
+            });
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DRAWITEM => {
+            if lparam != 0 {
+                let item = &*(lparam as *const DRAWITEMSTRUCT);
+                draw_owner_button(item);
+                1
+            } else {
+                0
+            }
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            let ctrl = lparam as HWND;
+            UI_STATE.with(|state| {
+                let ui = state.borrow();
+                let Some(theme) = ui.theme else {
+                    return 0;
+                };
+                unsafe {
+                    if ctrl == ui.log_hwnd {
+                        SetTextColor(hdc, gdi_color(argb(214, 226, 238)));
+                        SetBkColor(hdc, gdi_color(LOG_BG));
+                        theme.log_brush as LRESULT
+                    } else {
+                        SetTextColor(hdc, gdi_color(TEXT));
+                        SetBkColor(hdc, gdi_color(FIELD_BG));
+                        theme.edit_brush as LRESULT
+                    }
+                }
+            })
+        }
+        WM_CTLCOLORBTN => {
+            let hdc = wparam as HDC;
+            let ctrl = lparam as HWND;
+            let id = GetDlgCtrlID(ctrl);
+            UI_STATE.with(|state| {
+                let ui = state.borrow();
+                let Some(theme) = ui.theme else {
+                    return 0;
+                };
+                let on_window_bg = matches!(
+                    id,
+                    ID_BTN_PLAY_LOCAL
+                        | ID_BTN_LAUNCH_HOSTED
+                        | ID_BTN_DALCTL
+                        | ID_BTN_FIREWALL_HOSTING
+                        | ID_BTN_CLOSE_HOSTING
+                        | ID_BTN_CANCEL
+                );
+                unsafe {
+                    SetBkColor(hdc, gdi_color(if on_window_bg { BG_BOT } else { CARD }));
+                    SetTextColor(hdc, gdi_color(TEXT));
+                }
+                if on_window_bg {
+                    theme.bg_brush as LRESULT
+                } else {
+                    theme.card_brush as LRESULT
+                }
+            })
         }
         WM_TIMER => {
             if wparam == TIMER_ID {
@@ -1332,7 +2067,7 @@ fn check_ports_free(ports: &Ports) -> Result<(), String> {
     for (name, port) in all {
         if port_in_use(port) {
             return Err(format!(
-                "port {port} ({name}) is already in use on this PC. Choose different ports under Advanced ports or close the other program."
+                "port {port} ({name}) is already in use on this PC. Choose different ports under Advanced Ports or close the other program."
             ));
         }
     }
@@ -1676,7 +2411,7 @@ fn host_worker_inner(
         shared.launch_requested.store(true, Ordering::SeqCst);
     } else {
         shared.push(HostEvent::Status(format!(
-            "{base}\r\nServers ready — hosting without launching the game client. Use Launch game client when ready."
+            "{base}\r\nServers ready — hosting without launching the game client. Use Launch Game Client when ready."
         )));
     }
     let mut client_track: Option<HostClientTrack> = None;
@@ -1704,7 +2439,7 @@ fn host_worker_inner(
                 if had_game {
                     log_line(root, "game client exited; servers still running");
                     shared.push(HostEvent::Status(format!(
-                        "{base}\r\nGame client exited — servers still running. Launch it again or Stop hosting."
+                        "{base}\r\nGame client exited — servers still running. Launch it again or Stop Hosting."
                     )));
                 } else {
                     log_line(root, "launcher chain ended without starting DAL.run");

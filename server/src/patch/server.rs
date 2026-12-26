@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
+use serde_json::{json, Value};
 
+use crate::admin::{self, AdminHandler};
 use crate::log;
 use crate::net;
 use crate::patch::filelist::{self, VERIFY_FILES};
@@ -42,6 +44,18 @@ pub struct Args {
     /// game_dir/DUEL.INI (the host's local copy points at 127.0.0.1).
     #[arg(long)]
     pub duel_ini: Option<PathBuf>,
+
+    /// Admin control port on 127.0.0.1 for log subscription/status.
+    #[arg(long, env = "ADMIN_PORT", default_value_t = 11002)]
+    pub admin_port: u16,
+
+    /// Admin bind address (keep 127.0.0.1 unless you know what you are doing).
+    #[arg(long, env = "ADMIN_BIND", default_value = "127.0.0.1")]
+    pub admin_bind: String,
+
+    /// Optional token required in admin requests.
+    #[arg(long, env = "ADMIN_TOKEN")]
+    pub admin_token: Option<String>,
 }
 
 /// Serve one request.
@@ -184,6 +198,27 @@ fn write_debug_filelist(args: &Args) -> io::Result<()> {
 /// Run the patch server until the process is killed.
 pub fn run(args: Args) -> io::Result<()> {
     write_debug_filelist(&args)?;
+    let admin_port = args.port;
+    let admin_bind = args.bind.clone();
+    let handler: AdminHandler = Arc::new(move |req: &Value| -> Result<Value, String> {
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        match cmd {
+            "status" => Ok(json!({
+                "service": "patch",
+                "port": admin_port,
+                "bind": admin_bind,
+            })),
+            "shutdown" | "kick_all" => Ok(json!({"shutdown": true})),
+            _ => Err(format!("unknown patch admin command: {cmd}")),
+        }
+    });
+    admin::start(
+        "patch",
+        &args.admin_bind,
+        args.admin_port,
+        args.admin_token.clone(),
+        handler,
+    )?;
     let listener = net::bind_listener(args.port, "PATCH", &args.bind);
     let game_dir = Arc::new(args.game_dir);
     let filelist = Arc::new(

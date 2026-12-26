@@ -18,6 +18,21 @@ use crate::log;
 
 pub type AdminHandler = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
+/// Decide whether a log line belongs to this admin endpoint. In `dal_all`
+/// the process has three admin ports sharing one log bus; untagged process
+/// lines (e.g. startup banners) are delivered only to the `login` endpoint so
+/// an attaching supervisor sees them once instead of once per service. A
+/// standalone `patch_server` has no other endpoint, so its untagged `[init]`/
+/// `[req]` lines belong to its `patch` endpoint.
+fn line_belongs_to(server_name: &str, line: &str) -> bool {
+    match log::line_service(line) {
+        Some(service) => service == server_name,
+        None => server_name == "login" || server_name == "patch",
+    }
+}
+
+
+
 /// Shared admin handler for `set_verbose` / `verbose` requests.
 pub fn set_verbose(req: &Value, service: &str) -> Result<Value, String> {
     let enabled = req
@@ -117,27 +132,31 @@ fn handle_client(
             let ack = json!({"ok": true, "data": {"subscribed": true}});
             writeln!(writer, "{ack}")?;
             writer.flush()?;
-            for line in snapshot {
-                if matches!(
-                    log::line_service(&line),
-                    Some(service) if service != server_name
-                ) {
+            let pid = std::process::id();
+            for entry in snapshot {
+                if !line_belongs_to(server_name, &entry.line) {
                     continue;
                 }
-                let event = json!({"event": "log", "line": line});
+                let event = json!({
+                    "event": "log",
+                    "line": entry.line,
+                    "seq": entry.seq,
+                    "pid": pid,
+                });
                 if writeln!(writer, "{event}").is_err() || writer.flush().is_err() {
                     return Ok(());
                 }
+            }
+            let end = json!({"event": "replay_end"});
+            if writeln!(writer, "{end}").is_err() || writer.flush().is_err() {
+                return Ok(());
             }
             loop {
                 match rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(line) => {
                         // In `dal_all` all three services share one in-process
                         // log bus; only forward this endpoint's service lines.
-                        if matches!(
-                            log::line_service(&line),
-                            Some(service) if service != server_name
-                        ) {
+                        if !line_belongs_to(server_name, &line) {
                             continue;
                         }
                         let event = json!({"event": "log", "line": line});

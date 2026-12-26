@@ -678,6 +678,7 @@ fn send_shared(stream: &Arc<Mutex<TcpStream>>, opcode: u16, body: &[u8]) -> io::
     net::write_packet(&mut guard, opcode, body)
 }
 
+
 fn client_stream(state: &ServerState, client_id: u64) -> Option<Arc<Mutex<TcpStream>>> {
     state
         .clients
@@ -2531,6 +2532,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 // non-host sessions are clean for repeated matches.
                 session.reset_game_latches();
                 let Some(room_index) = session.room_index else {
+                    // Solo practice/tutorial hero select has no room.
                     session.send(OP_HERO_SELECT_RES, &[0, 2])?;
                     continue;
                 };
@@ -2930,6 +2932,8 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 }
             }
             OP_STAGE_SYNC => {
+                if session.room_index.is_none() {
+                }
                 handle_stage_sync(session, &packet.payload)?;
             }
             OP_GAME_ENTER_ACK => {
@@ -3609,6 +3613,49 @@ fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()
     Ok(())
 }
 
+fn normalize_admin_broadcast(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("message is required".into());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("message cannot contain control characters".into());
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > 180 {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return Err("message is required".into());
+    }
+    Ok(out)
+}
+
+/// Send an admin broadcast as OP_CHAT_STATUS (3026). Every client screen pump
+/// (lobby, waiting room, hero select, loading, gameplay, and solo practice)
+/// falls back to FUN_00436250 for this opcode and renders `[System] : msg` in
+/// that screen's active chat widget. Returns the number of clients reached.
+fn broadcast_system_message(state: &ServerState, message: &str) -> usize {
+    let streams: Vec<Arc<Mutex<TcpStream>>> = state
+        .clients
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|entry| Arc::clone(&entry.stream))
+        .collect();
+    let body = build_team_chat(1, "[System]", message.as_bytes());
+    let mut sent = 0usize;
+    for stream in streams {
+        if send_shared(&stream, OP_CHAT_STATUS, &body).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
 fn admin_handler(state: Arc<ServerState>) -> AdminHandler {
     Arc::new(move |req: &Value| {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
@@ -3682,12 +3729,13 @@ fn admin_handler(state: Arc<ServerState>) -> AdminHandler {
                 Ok(json!({"kicked": true, "client_id": client_id, "target": target}))
             }
             "broadcast" => {
-                let message = req.get("message").and_then(Value::as_str).unwrap_or("");
-                if message.is_empty() {
-                    return Err("message is required".into());
-                }
-                log::log(&format!("[game] admin broadcast: {message}"));
-                Ok(json!({"sent": true}))
+                let raw = req.get("message").and_then(Value::as_str).unwrap_or("");
+                let message = normalize_admin_broadcast(raw)?;
+                let sent = broadcast_system_message(&state, &message);
+                log::log(&format!(
+                    "[game] admin broadcast ({sent} client(s)): {message}"
+                ));
+                Ok(json!({"sent": sent}))
             }
             other => Err(format!("unknown game admin command: {other}")),
         }

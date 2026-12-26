@@ -7,7 +7,7 @@ use postgres::{Client, NoTls, Row};
 use crate::domain::{
     now_unix, Account, CharacterRecord, Session, SessionStage, DEFAULT_CRA, DEFAULT_RANK,
 };
-use crate::storage::{Storage, StoreResult};
+use crate::storage::{LoginBlock, Storage, StoreResult};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS characters (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_characters_account ON characters(account_id);
+CREATE TABLE IF NOT EXISTS login_blocks (
+    username TEXT PRIMARY KEY,
+    banned_until BIGINT NOT NULL DEFAULT 0,
+    failed_attempts BIGINT NOT NULL DEFAULT 0,
+    last_failed_at BIGINT NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS matches (
     id BIGSERIAL PRIMARY KEY,
     account_id BIGINT NOT NULL,
@@ -154,6 +160,9 @@ impl Storage for PostgresStore {
         let n = client
             .execute("DELETE FROM accounts WHERE username = $1", &[&username])
             .map_err(|e| e.to_string())?;
+        client
+            .execute("DELETE FROM login_blocks WHERE username = $1", &[&username])
+            .map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
 
@@ -245,6 +254,53 @@ impl Storage for PostgresStore {
         Ok(())
     }
 
+    fn get_login_block(&self, username: &str) -> StoreResult<Option<LoginBlock>> {
+        let mut client = self.lock();
+        let row = client
+            .query_opt(
+                "SELECT banned_until, failed_attempts, last_failed_at FROM login_blocks WHERE username = $1",
+                &[&username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(row.map(|row| LoginBlock {
+            banned_until: row.get(0),
+            failed_attempts: row.get::<_, i64>(1).max(0) as u32,
+            last_failed_at: row.get(2),
+        }))
+    }
+
+    fn set_login_block(&self, username: &str, block: LoginBlock) -> StoreResult<()> {
+        let mut client = self.lock();
+        client
+            .execute(
+                "INSERT INTO login_blocks (username, banned_until, failed_attempts, last_failed_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (username) DO UPDATE SET
+                   banned_until = EXCLUDED.banned_until,
+                   failed_attempts = EXCLUDED.failed_attempts,
+                   last_failed_at = EXCLUDED.last_failed_at",
+                &[
+                    &username,
+                    &block.banned_until,
+                    &(block.failed_attempts as i64),
+                    &block.last_failed_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn clear_login_block(&self, username: &str) -> StoreResult<bool> {
+        let mut client = self.lock();
+        let n = client
+            .execute(
+                "DELETE FROM login_blocks WHERE username = $1",
+                &[&username],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
     fn list_characters(&self, account_id: i64) -> StoreResult<Vec<CharacterRecord>> {
         let mut client = self.lock();
         let sql = format!(
@@ -279,6 +335,17 @@ impl Storage for PostgresStore {
             )
             .map_err(|e| format!("create_character: {e}"))?;
         Ok(character_from_row(&row))
+    }
+
+    fn character_name_exists(&self, name: &str) -> StoreResult<bool> {
+        let mut client = self.lock();
+        let row = client
+            .query_opt(
+                "SELECT 1 FROM characters WHERE name = $1 LIMIT 1",
+                &[&name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(row.is_some())
     }
 
     fn delete_character(&self, account_id: i64, name: &str) -> StoreResult<bool> {
