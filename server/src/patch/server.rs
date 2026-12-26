@@ -26,6 +26,10 @@ pub struct Args {
     #[arg(default_value_t = DEFAULT_PORT)]
     pub port: u16,
 
+    /// Bind address for the HTTP listener (127.0.0.1 = local only).
+    #[arg(long, env = "DAL_BIND", default_value = "0.0.0.0")]
+    pub bind: String,
+
     /// Directory holding DUEL.INI / DALPatch.run / DAL.exe.
     #[arg(long, default_value = ".")]
     pub game_dir: PathBuf,
@@ -180,7 +184,7 @@ fn write_debug_filelist(args: &Args) -> io::Result<()> {
 /// Run the patch server until the process is killed.
 pub fn run(args: Args) -> io::Result<()> {
     write_debug_filelist(&args)?;
-    let listener = net::bind_listener(args.port, "PATCH");
+    let listener = net::bind_listener(args.port, "PATCH", &args.bind);
     let game_dir = Arc::new(args.game_dir);
     let filelist = Arc::new(
         args.filelist

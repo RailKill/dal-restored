@@ -6,7 +6,7 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 
-use crate::log::{debug_protocol_enabled, log_hexdump_if, service_log};
+use crate::log::{log_payload_if, service_log};
 
 /// Size of the `[opcode][length]` header.
 pub const HEADER_LEN: usize = 4;
@@ -63,6 +63,6 @@ pub fn write_packet(stream: &mut TcpStream, opcode: u16, payload: &[u8]) -> io::
         "  --> SEND opcode={opcode} (0x{opcode:X}) len={}",
         payload.len()
     ));
-    log_hexdump_if(debug_protocol_enabled(), payload);
+    log_payload_if(opcode, payload);
     Ok(())
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use serde_json::{json, Value};
 
-use crate::admin::{self, AdminHandler};
+use crate::admin::{self, AdminHandler, set_verbose};
 use crate::auth;
 use crate::config::{AdminArgs, CommonArgs, StorageArgs, DEFAULT_SQLITE_PATH};
 use crate::domain::{now_unix, CharacterRecord, SessionStage};
@@ -671,7 +671,6 @@ struct ServerState {
     clients: Mutex<HashMap<u64, ClientEntry>>,
     active_sessions: Mutex<HashSet<String>>,
     next_client_id: AtomicU64,
-    debug_protocol: bool,
 }
 
 fn send_shared(stream: &Arc<Mutex<TcpStream>>, opcode: u16, body: &[u8]) -> io::Result<()> {
@@ -1574,7 +1573,6 @@ struct GameSession {
     gameplay_ready_sent: bool,
     gameplay_confirm_sent: bool,
     result_reply_sent: bool,
-    debug_protocol: bool,
 }
 
 impl GameSession {
@@ -1698,7 +1696,7 @@ fn run_session(
                 packet.opcode,
                 packet.payload.len()
             ));
-            log::log_hexdump_if(state.debug_protocol, &packet.payload);
+            log::log_payload_if(packet.opcode, &packet.payload);
             if packet.opcode != OP_KEY_EXCHANGE {
                 log::log("[game] !! opcode before authentication; ignoring");
                 continue;
@@ -1789,7 +1787,6 @@ fn run_session(
         gameplay_ready_sent: false,
         gameplay_confirm_sent: false,
         result_reply_sent: false,
-        debug_protocol: state.debug_protocol,
     };
 
     let result = (|| -> io::Result<()> {
@@ -1821,7 +1818,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             packet.opcode,
             packet.payload.len()
         ));
-        log::log_hexdump_if(session.debug_protocol, &packet.payload);
+        log::log_payload_if(packet.opcode, &packet.payload);
 
         // Drop stale room membership (e.g. after the host kicked this player).
         if let Some(index) = session.room_index {
@@ -3635,7 +3632,9 @@ fn admin_handler(state: Arc<ServerState>) -> AdminHandler {
                 "backend": state.storage.backend_name(),
                 "clients": state.clients.lock().unwrap().len(),
                 "rooms": state.rooms.lock().unwrap().all_waiting().len(),
+                "verbose": log::debug_protocol_enabled(),
             })),
+            "set_verbose" | "verbose" => set_verbose(req, "game"),
             "list_rooms" => {
                 let rooms = state.rooms.lock().unwrap().all_waiting();
                 let list: Vec<Value> = rooms
@@ -3712,7 +3711,6 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         clients: Mutex::new(HashMap::new()),
         active_sessions: Mutex::new(HashSet::new()),
         next_client_id: AtomicU64::new(1),
-        debug_protocol: args.common.debug_protocol,
     });
     admin::start(
         "game",
@@ -3731,7 +3729,7 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         }
     });
 
-    let listener = net::bind_listener(args.port, "game");
+    let listener = net::bind_listener(args.port, "game", &args.common.bind);
     let handler: net::listener::ConnectionHandler =
         Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&state)));
     net::listener::accept_loop(listener, "game", handler)

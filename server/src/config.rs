@@ -97,6 +97,10 @@ impl AdminArgs {
 /// Flags shared by every server binary; flatten into a server's `Args`.
 #[derive(Parser, Debug, Clone)]
 pub struct CommonArgs {
+    /// Bind address for client-facing listener(s) (127.0.0.1 = local only).
+    #[arg(long, env = "DAL_BIND", default_value = "0.0.0.0")]
+    pub bind: String,
+
     /// IP advertised for the world/game servers (1003 / 1004 payloads).
     #[arg(long, default_value = DEFAULT_IP)]
     pub ip: String,
@@ -140,6 +144,7 @@ pub struct CommonArgs {
 impl Default for CommonArgs {
     fn default() -> Self {
         Self {
+            bind: "0.0.0.0".into(),
             ip: DEFAULT_IP.into(),
             channels: DEFAULT_CHANNELS.iter().map(|s| s.to_string()).collect(),
             room: DEFAULT_GUILD.into(),

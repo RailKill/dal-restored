@@ -18,7 +18,7 @@ use std::time::Duration;
 use clap::Parser;
 use serde_json::{json, Value};
 
-use crate::admin::{self, AdminHandler};
+use crate::admin::{self, AdminHandler, set_verbose};
 use crate::auth;
 use crate::config::{AdminArgs, CommonArgs, StorageArgs, DEFAULT_SQLITE_PATH};
 use crate::domain::{now_unix, CharacterRecord, SessionStage};
@@ -68,7 +68,6 @@ pub struct Args {
 struct WorldState {
     storage: Arc<dyn Storage>,
     common: Arc<CommonArgs>,
-    debug_protocol: bool,
     /// Active connections keyed by session token hash (prevents duplicate use).
     active_sessions: Mutex<HashMap<String, u64>>,
     /// Every open world TCP connection (raw stream clone) for admin shutdown/kick.
@@ -188,7 +187,6 @@ fn run_handshake(
     let mut session: Option<Session> = None;
     let mut push_done = Some(push_done);
     let mut push_stop = Some(push_stop);
-    let mut debug_protocol = state.debug_protocol;
 
     while let Some(packet) = net::read_packet(&mut stream)? {
         log::log(&format!(
@@ -197,7 +195,7 @@ fn run_handshake(
             packet.opcode,
             packet.payload.len()
         ));
-        log::log_hexdump_if(debug_protocol, &packet.payload);
+        log::log_payload_if(packet.opcode, &packet.payload);
 
         match packet.opcode {
             OP_KEY_EXCHANGE if session.is_none() => {
@@ -213,7 +211,6 @@ fn run_handshake(
                     log::log("[world] !! 2009 session validation failed");
                     return reject(&mut stream);
                 };
-                debug_protocol = state.debug_protocol;
                 let token_hash = session_row.token_hash.clone();
                 {
                     let mut active = state.active_sessions.lock().unwrap();
@@ -424,7 +421,9 @@ fn admin_handler(state: Arc<WorldState>) -> AdminHandler {
                 "service": "world",
                 "backend": state.storage.backend_name(),
                 "active_sessions": state.active_sessions.lock().unwrap().len(),
+                "verbose": log::debug_protocol_enabled(),
             })),
+            "set_verbose" | "verbose" => set_verbose(req, "world"),
             "list_users" => {
                 let accounts = state.storage.list_accounts().map_err(|e| e.to_string())?;
                 let mut users = Vec::new();
@@ -571,7 +570,6 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
     let state = Arc::new(WorldState {
         storage,
         common: Arc::new(args.common.clone()),
-        debug_protocol: args.common.debug_protocol,
         active_sessions: Mutex::new(HashMap::new()),
         connections: Mutex::new(HashMap::new()),
         next_conn_id: AtomicU64::new(1),
@@ -584,7 +582,7 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         admin_handler(Arc::clone(&state)),
     )?;
 
-    let listener = net::bind_listener(args.port, "world");
+    let listener = net::bind_listener(args.port, "world", &args.common.bind);
     let handler: net::listener::ConnectionHandler =
         Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&state)));
     net::listener::accept_loop(listener, "world", handler)

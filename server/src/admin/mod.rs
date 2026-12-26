@@ -18,6 +18,20 @@ use crate::log;
 
 pub type AdminHandler = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
+/// Shared admin handler for `set_verbose` / `verbose` requests.
+pub fn set_verbose(req: &Value, service: &str) -> Result<Value, String> {
+    let enabled = req
+        .get("enabled")
+        .or_else(|| req.get("verbose"))
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "enabled (true/false) is required".to_string())?;
+    log::set_debug_protocol(enabled);
+    log::log(&format!(
+        "[{service}] admin verbose payload logging -> {enabled}"
+    ));
+    Ok(json!({"verbose": enabled}))
+}
+
 /// Bind and start the admin listener on a background thread.
 pub fn start(
     server_name: &'static str,
@@ -97,11 +111,24 @@ fn handle_client(
         }
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         if cmd == "subscribe_logs" {
-            let rx = log::subscribe();
-            // Acknowledge, then stream log lines.
+            let (snapshot, rx) = log::subscribe();
+            // Acknowledge, then replay the current run's buffered lines before
+            // streaming live lines. Filtering matches the live path below.
             let ack = json!({"ok": true, "data": {"subscribed": true}});
             writeln!(writer, "{ack}")?;
             writer.flush()?;
+            for line in snapshot {
+                if matches!(
+                    log::line_service(&line),
+                    Some(service) if service != server_name
+                ) {
+                    continue;
+                }
+                let event = json!({"event": "log", "line": line});
+                if writeln!(writer, "{event}").is_err() || writer.flush().is_err() {
+                    return Ok(());
+                }
+            }
             loop {
                 match rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(line) => {

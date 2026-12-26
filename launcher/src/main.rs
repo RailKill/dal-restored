@@ -3,6 +3,7 @@
 
 mod config;
 mod ini;
+mod rotation;
 
 #[cfg(windows)]
 mod windows;
@@ -348,6 +349,11 @@ pub fn log_line(root: &Path, msg: &str) {
         return;
     }
     let path = dir.join("launcher.log");
+    rotation::rotate_if_needed(
+        &path,
+        rotation::DEFAULT_MAX_BYTES,
+        rotation::DEFAULT_KEEP,
+    );
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

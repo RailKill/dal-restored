@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -16,9 +16,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, GetStockObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_GUI_FONT, FF_MODERN, FIXED_PITCH, FW_NORMAL, HBRUSH, HGDIOBJ, OUT_DEFAULT_PRECIS,
+};
 use windows_sys::Win32::System::Console::SetConsoleTitleW;
 use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
 use windows_sys::Win32::System::Threading::*;
@@ -29,6 +35,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{load_online_config, Ports};
+use crate::rotation::{self, RotatingFile};
 use crate::{
     detect_lan_candidates, log_line, resolve_ipv4, sha256_file, LanCandidate, EXPECTED_DAL_EXE_SHA,
     EXPECTED_DAL_PATCH_SHA, EXPECTED_DAL_RUN_SHA,
@@ -50,6 +57,8 @@ const ID_BTN_CANCEL: i32 = 304;
 const ID_BTN_FIREWALL_HOSTING: i32 = 305;
 const ID_BTN_DALCTL: i32 = 306;
 const ID_BTN_CLOSE_HOSTING: i32 = 307;
+const ID_BTN_PLAY_LOCAL: i32 = 308;
+const ID_BTN_LAUNCH_HOSTED: i32 = 309;
 const ID_STATUS: i32 = 401;
 const ID_LOG: i32 = 402;
 const ID_HINT: i32 = 403;
@@ -150,6 +159,8 @@ enum HostEvent {
 struct HostShared {
     events: Mutex<VecDeque<HostEvent>>,
     stop: AtomicBool,
+    launch_requested: AtomicBool,
+    client_running: AtomicBool,
 }
 
 impl HostShared {
@@ -157,6 +168,8 @@ impl HostShared {
         Arc::new(Self {
             events: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
+            launch_requested: AtomicBool::new(false),
+            client_running: AtomicBool::new(false),
         })
     }
 
@@ -181,6 +194,8 @@ struct UiState {
     log_hwnd: HWND,
     status_hwnd: HWND,
     dalctl_btn: HWND,
+    launch_btn: HWND,
+    launch_hosted_btn: HWND,
     close_btn: HWND,
     attach_proc: HANDLE,
     log_lines: usize,
@@ -200,6 +215,8 @@ impl Default for UiState {
             log_hwnd: std::ptr::null_mut(),
             status_hwnd: std::ptr::null_mut(),
             dalctl_btn: std::ptr::null_mut(),
+            launch_btn: std::ptr::null_mut(),
+            launch_hosted_btn: std::ptr::null_mut(),
             close_btn: std::ptr::null_mut(),
             attach_proc: std::ptr::null_mut(),
             log_lines: 0,
@@ -285,6 +302,8 @@ struct CreatedUi {
     log_hwnd: HWND,
     status_hwnd: HWND,
     dalctl_btn: HWND,
+    launch_btn: HWND,
+    launch_hosted_btn: HWND,
     close_btn: HWND,
 }
 
@@ -312,10 +331,10 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         class_name.as_ptr(),
         title.as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        180,
         140,
+        100,
+        640,
         600,
-        482,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hinst,
@@ -342,11 +361,42 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         };
 
     host(
+        "BUTTON",
+        "Play Local (single PC, 127.0.0.1 only)",
+        WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
+        20,
+        14,
+        560,
+        42,
+        ID_BTN_PLAY_LOCAL,
+    );
+    host(
         "STATIC",
-        "Host on this PC (LAN IPv4 to advertise; pick an adapter or type):",
+        "Starts the servers and game client on this PC only; no LAN exposure and no firewall prompt.",
         0,
         20,
-        16,
+        62,
+        560,
+        18,
+        0,
+    );
+
+    host(
+        "BUTTON",
+        "Host LAN Server",
+        BS_GROUPBOX as u32,
+        20,
+        88,
+        560,
+        182,
+        0,
+    );
+    host(
+        "STATIC",
+        "LAN IPv4 to advertise (pick an adapter or type):",
+        0,
+        36,
+        108,
         420,
         18,
         0,
@@ -355,8 +405,8 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "EDIT",
         &detected,
         WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-        20,
         36,
+        128,
         220,
         24,
         ID_HOST_IP,
@@ -365,9 +415,9 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "COMBOBOX",
         "",
         WS_TABSTOP | (CBS_DROPDOWNLIST as u32) | WS_VSCROLL,
-        248,
-        36,
-        312,
+        264,
+        128,
+        300,
         200,
         ID_HOST_ADAPTER,
     );
@@ -384,8 +434,8 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "BUTTON",
         "Save progress on this PC (SQLite, PERSIST=1)",
         WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-        20,
-        68,
+        36,
+        160,
         380,
         22,
         ID_PERSIST,
@@ -394,18 +444,18 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "STATIC",
         "Pre-TLS release: LAN traffic is unencrypted. Use PERSIST=0 unless you trust the network.",
         0,
-        20,
-        96,
-        540,
-        34,
+        36,
+        184,
+        520,
+        18,
         0,
     );
     host(
         "BUTTON",
-        "Host Local Server",
-        WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
-        20,
-        134,
+        "Start Hosting LAN Server",
+        WS_TABSTOP | (BS_PUSHBUTTON as u32),
+        36,
+        214,
         200,
         30,
         ID_BTN_HOST,
@@ -414,9 +464,9 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "BUTTON",
         "Launch game client on this PC",
         WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-        240,
-        138,
-        320,
+        248,
+        218,
+        300,
         22,
         ID_LAUNCH_CLIENT,
     );
@@ -425,11 +475,21 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
     }
 
     host(
+        "BUTTON",
+        "Join LAN Server",
+        BS_GROUPBOX as u32,
+        20,
+        280,
+        560,
+        98,
+        0,
+    );
+    host(
         "STATIC",
         "Join a LAN host (IPv4 or hostname):",
         0,
-        20,
-        182,
+        36,
+        300,
         300,
         18,
         0,
@@ -438,8 +498,8 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "EDIT",
         "",
         WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-        20,
-        202,
+        36,
+        322,
         260,
         24,
         ID_JOIN_HOST,
@@ -448,8 +508,8 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "BUTTON",
         "Join LAN Server",
         WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        300,
-        198,
+        308,
+        318,
         200,
         30,
         ID_BTN_JOIN,
@@ -460,26 +520,26 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "Advanced ports",
         BS_GROUPBOX as u32,
         20,
-        244,
-        540,
-        110,
+        388,
+        560,
+        112,
         0,
     );
     let port_fields = [
-        ("Login", ID_PORT_LOGIN, 40, 10000),
-        ("World", ID_PORT_WORLD, 160, 10001),
-        ("Game", ID_PORT_GAME, 280, 10003),
-        ("Patch", ID_PORT_PATCH, 400, 10002),
+        ("Login", ID_PORT_LOGIN, 36, 10000),
+        ("World", ID_PORT_WORLD, 156, 10001),
+        ("Game", ID_PORT_GAME, 276, 10003),
+        ("Patch", ID_PORT_PATCH, 396, 10002),
     ];
     for (label, id, x, default_port) in port_fields {
-        host("STATIC", label, 0, x, 272, 100, 18, 0);
+        host("STATIC", label, 0, x, 410, 100, 18, 0);
         host(
             "EDIT",
             &default_port.to_string(),
             WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
             x,
-            292,
-            90,
+            430,
+            100,
             24,
             id,
         );
@@ -490,7 +550,7 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "Allow LAN Through Firewall",
         WS_TABSTOP | (BS_PUSHBUTTON as u32),
         20,
-        370,
+        516,
         250,
         30,
         ID_BTN_FIREWALL,
@@ -499,14 +559,14 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "BUTTON",
         "Cancel",
         WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        400,
-        370,
-        160,
+        440,
+        516,
+        140,
         30,
         ID_BTN_CANCEL,
     );
 
-    // Hosting view controls (hidden until Host Local Server is clicked).
+    // Hosting view controls (hidden until local play or LAN hosting starts).
     let mut hosting =
         |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
             let ctrl = add_control(hwnd, class, text, style, x, y, w, h, id, font);
@@ -524,7 +584,7 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         20,
         16,
         560,
-        40,
+        44,
         ID_STATUS,
     );
     let log_hwnd = hosting(
@@ -532,58 +592,91 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         "",
         WS_BORDER
             | WS_VSCROLL
+            | WS_HSCROLL
             | WS_TABSTOP
             | (ES_MULTILINE as u32)
             | (ES_READONLY as u32)
-            | (ES_AUTOVSCROLL as u32),
+            | (ES_AUTOVSCROLL as u32)
+            | (ES_AUTOHSCROLL as u32),
         20,
-        64,
+        68,
         560,
-        244,
+        310,
         ID_LOG,
     );
     if !log_hwnd.is_null() {
         SendMessageW(log_hwnd, EM_SETLIMITTEXT_MSG, 1_000_000, 0);
+        // Monospace log pane (the rest of the dialog keeps the UI font).
+        let face = wide("Consolas");
+        let mono = CreateFontW(
+            -13,
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            (FIXED_PITCH | FF_MODERN) as u32,
+            face.as_ptr(),
+        );
+        if !mono.is_null() {
+            SendMessageW(log_hwnd, WM_SETFONT, mono as usize, 1);
+        }
     }
     hosting(
         "STATIC",
-        "Commands and live log TUI: click Open dalctl Console. Logs are also saved to logs\\server.log.",
+        "Servers keep running independently of the game client. Closing this window stops them. Logs are saved to logs\\server.log (rotated).",
         0,
         20,
-        314,
+        382,
         560,
-        18,
+        32,
         ID_HINT,
+    );
+    let launch_hosted_btn = hosting(
+        "BUTTON",
+        "Launch game client",
+        WS_TABSTOP | (BS_PUSHBUTTON as u32),
+        20,
+        424,
+        170,
+        32,
+        ID_BTN_LAUNCH_HOSTED,
     );
     let dalctl_btn = hosting(
         "BUTTON",
         "Open dalctl Console",
         WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        20,
-        346,
-        190,
-        30,
+        200,
+        424,
+        180,
+        32,
         ID_BTN_DALCTL,
+    );
+    let close_btn = hosting(
+        "BUTTON",
+        "Stop hosting",
+        WS_TABSTOP | (BS_PUSHBUTTON as u32),
+        440,
+        424,
+        140,
+        32,
+        ID_BTN_CLOSE_HOSTING,
     );
     hosting(
         "BUTTON",
         "Allow LAN Through Firewall",
         WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        220,
-        346,
+        20,
+        468,
         240,
         30,
         ID_BTN_FIREWALL_HOSTING,
-    );
-    let close_btn = hosting(
-        "BUTTON",
-        "Close",
-        WS_TABSTOP | (BS_PUSHBUTTON as u32),
-        470,
-        346,
-        110,
-        30,
-        ID_BTN_CLOSE_HOSTING,
     );
     if !dalctl_btn.is_null() {
         EnableWindow(dalctl_btn, 0);
@@ -598,6 +691,8 @@ unsafe fn create_local_window() -> Result<CreatedUi, String> {
         log_hwnd,
         status_hwnd,
         dalctl_btn,
+        launch_btn,
+        launch_hosted_btn,
         close_btn,
     })
 }
@@ -619,6 +714,8 @@ fn show_local_dialog(root: &Path) -> Result<Option<Outcome>, String> {
         s.log_hwnd = created.log_hwnd;
         s.status_hwnd = created.status_hwnd;
         s.dalctl_btn = created.dalctl_btn;
+        s.launch_btn = created.launch_btn;
+        s.launch_hosted_btn = created.launch_hosted_btn;
         s.close_btn = created.close_btn;
     });
     unsafe {
@@ -734,6 +831,30 @@ unsafe fn start_hosting(hwnd: HWND) {
     let persist = checked as usize == BST_CHECKED_VALUE;
     let launch_checked = SendMessageW(GetDlgItem(hwnd, ID_LAUNCH_CLIENT), BM_GETCHECK_VALUE, 0, 0);
     let launch_client = launch_checked as usize == BST_CHECKED_VALUE;
+    start_hosting_session(hwnd, &ip, ports, persist, launch_client, false);
+}
+
+unsafe fn start_local(hwnd: HWND) {
+    let ports = match read_ports(hwnd) {
+        Ok(p) => p,
+        Err(e) => {
+            message_box(hwnd, &e, MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+    let checked = SendMessageW(GetDlgItem(hwnd, ID_PERSIST), BM_GETCHECK_VALUE, 0, 0);
+    let persist = checked as usize == BST_CHECKED_VALUE;
+    start_hosting_session(hwnd, "127.0.0.1", ports, persist, true, true);
+}
+
+unsafe fn start_hosting_session(
+    hwnd: HWND,
+    ip: &str,
+    ports: Ports,
+    persist: bool,
+    launch_client: bool,
+    local_only: bool,
+) {
     let root = UI_STATE.with(|state| state.borrow().root.clone());
     if let Err(err) = crate::ini::write_duel_ini(&root, "127.0.0.1", &ports) {
         message_box(hwnd, &err, MB_OK | MB_ICONERROR);
@@ -743,19 +864,20 @@ unsafe fn start_hosting(hwnd: HWND) {
     let shared = HostShared::new();
     let shared_clone = Arc::clone(&shared);
     let root_clone = root.clone();
-    let ip_clone = ip.clone();
+    let ip_owned = ip.to_string();
     let thread = thread::spawn(move || {
         host_worker(
             root_clone,
-            ip_clone,
+            ip_owned,
             ports,
             persist,
             launch_client,
+            local_only,
             shared_clone,
         );
     });
 
-    let base = base_status(&ip, &ports, persist);
+    let base = base_status(ip, &ports, persist, local_only);
     UI_STATE.with(|state| {
         let mut ui = state.borrow_mut();
         ui.host_session = Some(HostSession {
@@ -783,15 +905,23 @@ unsafe fn start_hosting(hwnd: HWND) {
         if !ui.dalctl_btn.is_null() {
             EnableWindow(ui.dalctl_btn, 0);
         }
+        if !ui.launch_hosted_btn.is_null() {
+            EnableWindow(ui.launch_hosted_btn, 1);
+        }
         if !ui.close_btn.is_null() {
             EnableWindow(ui.close_btn, 1);
         }
     });
 }
 
-fn base_status(lan_ip: &str, ports: &Ports, persist: bool) -> String {
+fn base_status(lan_ip: &str, ports: &Ports, persist: bool, local_only: bool) -> String {
     format!(
-        "Hosting on {lan_ip}  (login {}, world {}, game {}, patch {})  {}",
+        "{} on {lan_ip}  (login {}, world {}, game {}, patch {})  {}",
+        if local_only {
+            "Local only (loopback, nobody can join)"
+        } else {
+            "Hosting"
+        },
         ports.login,
         ports.world,
         ports.game,
@@ -890,6 +1020,11 @@ unsafe fn process_ui_events(hwnd: HWND) {
                             EnableWindow(ui.dalctl_btn, 1);
                         }
                     }
+                    if !ui.launch_hosted_btn.is_null() {
+                        unsafe {
+                            EnableWindow(ui.launch_hosted_btn, 1);
+                        }
+                    }
                 }),
                 HostEvent::Stopped(error) => {
                     handle_host_stopped(hwnd, error);
@@ -898,10 +1033,20 @@ unsafe fn process_ui_events(hwnd: HWND) {
             }
         }
     }
+    let client_running = UI_STATE.with(|state| {
+        state.borrow().host_session.as_ref().map(|session| {
+            session.shared.client_running.load(Ordering::SeqCst)
+        })
+    });
     UI_STATE.with(|state| {
         let mut ui = state.borrow_mut();
         unsafe {
             check_attach_console(&mut ui);
+            if let Some(running) = client_running {
+                if !ui.launch_hosted_btn.is_null() {
+                    EnableWindow(ui.launch_hosted_btn, if running { 0 } else { 1 });
+                }
+            }
         }
     });
 }
@@ -934,6 +1079,19 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) {
     match id {
         ID_BTN_CANCEL => {
             DestroyWindow(hwnd);
+        }
+        ID_BTN_PLAY_LOCAL => {
+            start_local(hwnd);
+        }
+        ID_BTN_LAUNCH_HOSTED => {
+            UI_STATE.with(|state| {
+                let ui = state.borrow();
+                if ui.hosting && !ui.window_closing {
+                    if let Some(session) = &ui.host_session {
+                        session.shared.launch_requested.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
         }
         ID_BTN_HOST => {
             start_hosting(hwnd);
@@ -998,10 +1156,36 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) {
             }
         }
         ID_BTN_CLOSE_HOSTING => {
-            handle_window_close(hwnd);
+            stop_hosting(hwnd);
         }
         _ => {}
     }
+}
+
+unsafe fn stop_hosting(hwnd: HWND) {
+    let (hosting, closing, root) = UI_STATE.with(|state| {
+        let ui = state.borrow();
+        (ui.hosting, ui.window_closing, ui.root.clone())
+    });
+    if !hosting || closing {
+        return;
+    }
+    log_line(&root, "hosting stop requested by user");
+    UI_STATE.with(|state| {
+        let ui = state.borrow();
+        if let Some(session) = &ui.host_session {
+            session.shared.stop.store(true, Ordering::SeqCst);
+        }
+        if !ui.status_hwnd.is_null() {
+            SetWindowTextW(ui.status_hwnd, wide("Stopping local servers...").as_ptr());
+        }
+        for ctrl in [ui.close_btn, ui.dalctl_btn, ui.launch_hosted_btn] {
+            if !ctrl.is_null() {
+                EnableWindow(ctrl, 0);
+            }
+        }
+    });
+    let _ = hwnd;
 }
 
 unsafe fn handle_window_close(hwnd: HWND) {
@@ -1138,11 +1322,6 @@ fn ensure_client(root: &Path) -> Result<PathBuf, String> {
     Ok(client)
 }
 
-fn port_in_use(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
-}
-
 fn check_ports_free(ports: &Ports) -> Result<(), String> {
     let all = [
         ("login", ports.login),
@@ -1179,8 +1358,7 @@ fn wait_for_ports(
         let all = [ports.login, ports.world, ports.game, ports.patch];
         let mut ready = true;
         for port in all {
-            let addr = SocketAddr::from(([127, 0, 0, 1], port));
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err() {
+            if !port_in_use(port) {
                 ready = false;
                 break;
             }
@@ -1219,7 +1397,7 @@ fn graceful_shutdown_servers() {
 
 fn spawn_log_reader<R: Read + Send + 'static>(
     reader: R,
-    log_file: Arc<Mutex<File>>,
+    log_file: Arc<Mutex<RotatingFile>>,
     shared: Arc<HostShared>,
 ) {
     thread::spawn(move || {
@@ -1234,8 +1412,7 @@ fn spawn_log_reader<R: Read + Send + 'static>(
                         .trim_end_matches(|c| c == '\r' || c == '\n')
                         .to_string();
                     if let Ok(mut file) = log_file.lock() {
-                        let _ = writeln!(file, "{text}");
-                        let _ = file.flush();
+                        let _ = file.write_line(&text);
                     }
                     shared.push(HostEvent::Log(text));
                 }
@@ -1251,13 +1428,111 @@ fn host_worker(
     ports: Ports,
     persist: bool,
     launch_client: bool,
+    local_only: bool,
     shared: Arc<HostShared>,
 ) {
-    let result = host_worker_inner(&root, &lan_ip, ports, persist, launch_client, &shared);
+    let result = host_worker_inner(
+        &root,
+        &lan_ip,
+        ports,
+        persist,
+        launch_client,
+        local_only,
+        &shared,
+    );
     if let Err(err) = &result {
         log_line(&root, &format!("hosting error: {err}"));
     }
     shared.push(HostEvent::Stopped(result.err()));
+}
+
+struct HostClientTrack {
+    start: Instant,
+    saw_chain: bool,
+    saw_game: bool,
+    absent_since: Option<Instant>,
+}
+
+impl HostClientTrack {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            saw_chain: false,
+            saw_game: false,
+            absent_since: None,
+        }
+    }
+
+    /// `Some(true)` = game chain exited after `DAL.run` was seen;
+    /// `Some(false)` = chain ended without starting the game; `None` = running.
+    fn poll(&mut self, job: &Job) -> Option<bool> {
+        let mut chain_alive = false;
+        let mut game_alive = false;
+        for pid in job.pids() {
+            if let Some(name) = process_basename(pid) {
+                match name.to_ascii_lowercase().as_str() {
+                    "dal.run" => {
+                        game_alive = true;
+                        chain_alive = true;
+                    }
+                    "dal.exe" | "dalpatch.run" => {
+                        chain_alive = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if game_alive {
+            self.saw_game = true;
+            self.saw_chain = true;
+            self.absent_since = None;
+            None
+        } else if chain_alive {
+            self.saw_chain = true;
+            self.absent_since = None;
+            None
+        } else if self.saw_game {
+            Some(true)
+        } else if self.saw_chain {
+            let t = *self.absent_since.get_or_insert_with(Instant::now);
+            if t.elapsed() > Duration::from_millis(1500) {
+                Some(false)
+            } else {
+                None
+            }
+        } else if self.start.elapsed() > Duration::from_secs(8) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+fn launch_hosted_client(
+    root: &Path,
+    client: &Path,
+    job: &Job,
+    shared: &Arc<HostShared>,
+    base: &str,
+) -> Result<HostClientTrack, String> {
+    shared.push(HostEvent::Status(format!(
+        "{base}\r\nServers ready — launching game client..."
+    )));
+    let mut ccmd = Command::new(client.join("DAL.exe"));
+    ccmd.current_dir(client)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = ccmd
+        .spawn()
+        .map_err(|e| format!("failed to start DAL.exe: {e}"))?;
+    job.assign(child.as_raw_handle())?;
+    log_line(root, &format!("started DAL.exe (pid {})", child.id()));
+    shared.client_running.store(true, Ordering::SeqCst);
+    shared.push(HostEvent::Status(format!(
+        "{base}\r\nGame client running. Servers stay up when it exits; use Open dalctl Console for admin commands."
+    )));
+    Ok(HostClientTrack::new())
 }
 
 fn host_worker_inner(
@@ -1266,6 +1541,7 @@ fn host_worker_inner(
     ports: Ports,
     persist: bool,
     launch_client: bool,
+    local_only: bool,
     shared: &Arc<HostShared>,
 ) -> Result<(), String> {
     let client = ensure_client(root)?;
@@ -1274,6 +1550,7 @@ fn host_worker_inner(
         return Err(format!("missing server supervisor {}", dalctl.display()));
     }
     ports.validate()?;
+    cleanup_stale_servers(root, &ports);
     check_ports_free(&ports)?;
 
     let data_dir = root.join("data");
@@ -1281,17 +1558,30 @@ fn host_worker_inner(
     fs::create_dir_all(&data_dir).map_err(|e| format!("mkdir {}: {e}", data_dir.display()))?;
     fs::create_dir_all(&logs_dir).map_err(|e| format!("mkdir {}: {e}", logs_dir.display()))?;
     let log_path = logs_dir.join("server.log");
-    let logfile = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+    let mut logfile = RotatingFile::open(
+        log_path.clone(),
+        rotation::DEFAULT_MAX_BYTES,
+        rotation::DEFAULT_KEEP,
+    )
+    .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = logfile.write_line(&format!(
+        "=== hosting session started (unix {unix}) {} lan_ip={lan_ip} persist={persist} ports={}/{}/{}/{} ===",
+        if local_only { "LOCAL-ONLY(bind=127.0.0.1)" } else { "LAN(bind=0.0.0.0)" },
+        ports.login,
+        ports.world,
+        ports.game,
+        ports.patch
+    ));
     let log_file = Arc::new(Mutex::new(logfile));
 
     let joiner_ini = data_dir.join("DUEL.JOINER.INI");
     crate::ini::write_duel_ini_to(root, &joiner_ini, lan_ip, &ports)?;
 
-    let base = base_status(lan_ip, &ports, persist);
+    let base = base_status(lan_ip, &ports, persist, local_only);
     shared.push(HostEvent::Status(format!(
         "{base}\r\nStarting local servers..."
     )));
@@ -1313,6 +1603,8 @@ fn host_worker_inner(
         .arg(lan_ip)
         .arg("--channel-ips")
         .arg(lan_ip)
+        .arg("--bind")
+        .arg(if local_only { "127.0.0.1" } else { "0.0.0.0" })
         .arg("--with-patch")
         .arg("--game-dir")
         .arg(client.as_os_str())
@@ -1330,7 +1622,7 @@ fn host_worker_inner(
     log_line(
         root,
         &format!(
-            "hosting: lan_ip={lan_ip} persist={persist} launch_client={launch_client} ports={}/{}/{}/{}",
+            "hosting: local_only={local_only} lan_ip={lan_ip} persist={persist} launch_client={launch_client} ports={}/{}/{}/{}",
             ports.login, ports.world, ports.game, ports.patch
         ),
     );
@@ -1381,50 +1673,60 @@ fn host_worker_inner(
     shared.push(HostEvent::Ready);
 
     if launch_client {
-        shared.push(HostEvent::Status(format!(
-            "{base}\r\nServers ready — launching game client..."
-        )));
-
-        let mut ccmd = Command::new(client.join("DAL.exe"));
-        ccmd.current_dir(&client)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = ccmd
-            .spawn()
-            .map_err(|e| format!("failed to start DAL.exe: {e}"))?;
-        job.assign(child.as_raw_handle())?;
-        log_line(root, &format!("started DAL.exe (pid {})", child.id()));
-        shared.push(HostEvent::Status(format!(
-            "{base}\r\nGame client running. Use Open dalctl Console for admin commands."
-        )));
-
-        let stopped_by_user = track_client_chain(&job, &shared.stop, root);
-        if stopped_by_user {
-            shared.push(HostEvent::Status("Stopping local servers...".into()));
-            log_line(root, "hosting stop requested");
-        } else {
-            shared.push(HostEvent::Status(format!(
-                "{base}\r\nGame exited — stopping servers..."
-            )));
-        }
+        shared.launch_requested.store(true, Ordering::SeqCst);
     } else {
         shared.push(HostEvent::Status(format!(
-            "{base}\r\nServers ready — hosting without launching the game client. Close to stop."
+            "{base}\r\nServers ready — hosting without launching the game client. Use Launch game client when ready."
         )));
-        loop {
-            if shared.stop.load(Ordering::SeqCst) {
-                shared.push(HostEvent::Status("Stopping local servers...".into()));
-                log_line(root, "hosting stop requested");
-                break;
-            }
-            if let Ok(Some(status)) = dalctl_child.try_wait() {
-                return Err(format!(
-                    "local server supervisor exited unexpectedly ({status}); see logs/server.log"
-                ));
-            }
-            thread::sleep(Duration::from_millis(120));
+    }
+    let mut client_track: Option<HostClientTrack> = None;
+
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            shared.push(HostEvent::Status("Stopping local servers...".into()));
+            log_line(root, "hosting stop requested");
+            break;
         }
+        if let Ok(Some(status)) = dalctl_child.try_wait() {
+            return Err(format!(
+                "local server supervisor exited unexpectedly ({status}); see logs/server.log"
+            ));
+        }
+        if let Some(track) = client_track.as_mut() {
+            if let Some(had_game) = track.poll(&job) {
+                client_track = None;
+                shared.client_running.store(false, Ordering::SeqCst);
+                if shared.stop.load(Ordering::SeqCst) {
+                    shared.push(HostEvent::Status("Stopping local servers...".into()));
+                    log_line(root, "hosting stop requested");
+                    break;
+                }
+                if had_game {
+                    log_line(root, "game client exited; servers still running");
+                    shared.push(HostEvent::Status(format!(
+                        "{base}\r\nGame client exited — servers still running. Launch it again or Stop hosting."
+                    )));
+                } else {
+                    log_line(root, "launcher chain ended without starting DAL.run");
+                    shared.push(HostEvent::Status(format!(
+                        "{base}\r\nGame client did not start — servers still running."
+                    )));
+                }
+            }
+        }
+        let requested = shared.launch_requested.swap(false, Ordering::SeqCst);
+        if requested && client_track.is_none() && !shared.client_running.load(Ordering::SeqCst) {
+            match launch_hosted_client(root, &client, &job, shared, &base) {
+                Ok(track) => client_track = Some(track),
+                Err(err) => {
+                    log_line(root, &format!("client launch failed: {err}"));
+                    shared.push(HostEvent::Status(format!(
+                        "{base}\r\nServers running, but the game client could not start: {err}"
+                    )));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
     }
 
     graceful_shutdown_servers();
@@ -1433,7 +1735,7 @@ fn host_worker_inner(
     Ok(())
 }
 
-fn process_basename(pid: u32) -> Option<String> {
+fn process_image_path(pid: u32) -> Option<PathBuf> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -1449,13 +1751,172 @@ fn process_basename(pid: u32) -> Option<String> {
         let full = OsString::from_wide(&buf[..size as usize])
             .to_string_lossy()
             .to_string();
-        Some(
-            full.rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(full.as_str())
-                .to_string(),
-        )
+        Some(PathBuf::from(full))
     }
+}
+
+fn process_basename(pid: u32) -> Option<String> {
+    let full = process_image_path(pid)?;
+    Some(
+        full.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    )
+}
+
+fn normalise_path_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
+    stripped.to_ascii_lowercase()
+}
+
+fn listening_tcp_owners_checked() -> Option<Vec<(u16, u32)>> {
+    let mut size: u32 = 0;
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            2, // AF_INET
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+    }
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let words = (size as usize + 3) / 4;
+    let mut buf = vec![0u32; words.max(1)];
+    let mut size2 = size;
+    let ret = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut size2,
+            0,
+            2,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if ret != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let table = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+        let count = (*table).dwNumEntries as usize;
+        let rows = (*table).table.as_ptr();
+        for index in 0..count {
+            let row = &*rows.add(index);
+            let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            out.push((port, row.dwOwningPid));
+        }
+    }
+    Some(out)
+}
+
+fn listening_tcp_owners() -> Vec<(u16, u32)> {
+    listening_tcp_owners_checked().unwrap_or_default()
+}
+
+/// Passive listener check used for port preflight/readiness. Unlike a TCP
+/// connect probe, this creates no short-lived client connection on the server.
+fn port_in_use(port: u16) -> bool {
+    if let Some(owners) = listening_tcp_owners_checked() {
+        return owners.iter().any(|(p, _)| *p == port);
+    }
+    // Fallback only if the TCP table API is unavailable.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+fn cleanup_stale_servers(root: &Path, ports: &Ports) {
+    let configured = [ports.login, ports.world, ports.game, ports.patch];
+    let server_dir = normalise_path_for_compare(&root.join("server"));
+    let mut targets: Vec<(u32, String)> = Vec::new();
+    let owners = listening_tcp_owners();
+    if owners.is_empty() {
+        return;
+    }
+    for (port, pid) in owners {
+        if !configured.contains(&port) || pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        let Some(name) = process_basename(pid) else {
+            continue;
+        };
+        let lname = name.to_ascii_lowercase();
+        if !matches!(
+            lname.as_str(),
+            "dal_all.exe" | "patch_server.exe" | "login_server.exe" | "world_server.exe" | "game_server.exe"
+        ) {
+            log_line(
+                root,
+                &format!("cleanup: port {port} is held by unrelated process {lname} (pid {pid}); leaving it alone"),
+            );
+            continue;
+        }
+        let Some(path) = process_image_path(pid) else {
+            log_line(
+                root,
+                &format!("cleanup: cannot inspect {lname} (pid {pid}) on port {port}; leaving it alone"),
+            );
+            continue;
+        };
+        if !normalise_path_for_compare(&path).starts_with(&server_dir) {
+            log_line(
+                root,
+                &format!(
+                    "cleanup: port {port} held by {lname} (pid {pid}) from another location {}; leaving it alone",
+                    path.display()
+                ),
+            );
+            continue;
+        }
+        if !targets.iter().any(|(p, _)| *p == pid) {
+            log_line(
+                root,
+                &format!("cleanup: found leftover {lname} (pid {pid}) on port {port}"),
+            );
+            targets.push((pid, lname));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    // Ask stale services to disconnect clients cleanly, then force-kill any
+    // that are still alive.
+    for admin_port in ADMIN_PORTS {
+        send_admin_shutdown(admin_port);
+    }
+    thread::sleep(Duration::from_millis(350));
+    for (pid, name) in targets {
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                log_line(
+                    root,
+                    &format!("cleanup: could not open {name} (pid {pid}) for termination"),
+                );
+                continue;
+            }
+            let ok = TerminateProcess(handle, 1);
+            CloseHandle(handle);
+            if ok != 0 {
+                log_line(
+                    root,
+                    &format!("cleanup: terminated leftover {name} (pid {pid})"),
+                );
+            } else {
+                log_line(
+                    root,
+                    &format!("cleanup: failed to terminate leftover {name} (pid {pid})"),
+                );
+            }
+        }
+    }
+    thread::sleep(Duration::from_millis(250));
 }
 
 fn track_client_chain(job: &Job, stop: &AtomicBool, root: &Path) -> bool {

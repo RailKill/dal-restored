@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::log;
 
-/// Address every mock server binds to.
+/// Default bind address for server client listeners (`--bind` overrides it;
+/// use `127.0.0.1` for local-only play with no LAN exposure/firewall prompt).
 pub const DEFAULT_BIND: &str = "0.0.0.0";
 
 /// Handler invoked on a separate thread for every accepted connection.
@@ -14,8 +15,8 @@ pub type ConnectionHandler = Arc<dyn Fn(TcpStream, SocketAddr) + Send + Sync>;
 
 /// Bind `port`, exiting with the same friendly diagnostics as the Python mock
 /// when the port is already taken.
-pub fn bind_listener(port: u16, name: &str) -> TcpListener {
-    let addr = format!("{DEFAULT_BIND}:{port}");
+pub fn bind_listener(port: u16, name: &str, bind: &str) -> TcpListener {
+    let addr = format!("{bind}:{port}");
     let listener = match TcpListener::bind(&addr) {
         Ok(listener) => listener,
         Err(err) => {

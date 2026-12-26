@@ -1,8 +1,10 @@
 //! `dalctl` -- central admin TUI, log multiplexer and process supervisor.
 
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,6 +25,9 @@ use dal_servers::admin::AdminClient;
 use dal_servers::config::parse_bool_flag;
 
 const DEFAULT_LOGIN_ADMIN: &str = "127.0.0.1:11000";
+/// Matches the server-side replay ring capacity so an attach console can show
+/// the full current server run.
+const TUI_LOG_CAPACITY: usize = 10_000;
 const DEFAULT_WORLD_ADMIN: &str = "127.0.0.1:11001";
 const DEFAULT_GAME_ADMIN: &str = "127.0.0.1:11003";
 
@@ -108,6 +113,15 @@ struct UpArgs {
     /// Joiner-facing DUEL.INI for patch_server (host LAN IP + ports).
     #[arg(long)]
     patch_duel_ini: Option<PathBuf>,
+    /// Client-facing listener bind address (127.0.0.1 = local only).
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: String,
+    /// Start with verbose protocol payload logging enabled (runtime-toggleable).
+    #[arg(long)]
+    verbose: bool,
+    /// Also tee raw server output to this file with size-based rotation.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -360,12 +374,91 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
 
+const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_KEEP: usize = 5;
+
+fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "dalctl.log".to_string());
+    path.with_file_name(format!("{name}.{index}"))
+}
+
+fn rotate_log_file(path: &Path, keep: usize) {
+    let _ = fs::remove_file(rotated_path(path, keep));
+    for index in (1..keep).rev() {
+        let from = rotated_path(path, index);
+        let to = rotated_path(path, index + 1);
+        if from.exists() {
+            let _ = fs::rename(&from, &to);
+        }
+    }
+    if path.exists() {
+        let _ = fs::rename(path, rotated_path(path, 1));
+    }
+}
+
+struct RotatingLog {
+    path: PathBuf,
+    file: Option<File>,
+    written: u64,
+    max_bytes: u64,
+    keep: usize,
+}
+
+impl RotatingLog {
+    fn open(path: PathBuf, max_bytes: u64, keep: usize) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= max_bytes {
+            rotate_log_file(&path, keep);
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file: Some(file),
+            written,
+            max_bytes,
+            keep,
+        })
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file = None;
+        rotate_log_file(&self.path, self.keep);
+        self.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
+        self.written = 0;
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        let bytes = line.len() as u64 + 1;
+        if self.written > 0 && self.written.saturating_add(bytes) > self.max_bytes {
+            let _ = self.rotate();
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file not open"))?;
+        writeln!(file, "{line}")?;
+        file.flush()?;
+        self.written = self.written.saturating_add(bytes);
+        Ok(())
+    }
+}
+
 fn spawn_server(
     name: &'static str,
     exe: &str,
     args: Vec<String>,
     tx: Sender<UiEvent>,
     children: &mut Vec<Child>,
+    log_sink: &Option<Arc<Mutex<RotatingLog>>>,
 ) -> io::Result<()> {
     let path = exe_path(exe);
     if !path.exists() {
@@ -381,19 +474,29 @@ fn spawn_server(
     hide_console(&mut cmd);
     let mut child = cmd.spawn()?;
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(name, stdout, tx.clone());
+        spawn_reader(name, stdout, tx.clone(), log_sink.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(name, stderr, tx.clone());
+        spawn_reader(name, stderr, tx.clone(), log_sink.clone());
     }
     children.push(child);
     Ok(())
 }
 
-fn spawn_reader<R: Read + Send + 'static>(name: &'static str, stream: R, tx: Sender<UiEvent>) {
+fn spawn_reader<R: Read + Send + 'static>(
+    name: &'static str,
+    stream: R,
+    tx: Sender<UiEvent>,
+    log_sink: Option<Arc<Mutex<RotatingLog>>>,
+) {
     thread::spawn(move || {
         let reader = BufReader::new(stream);
         for line in reader.lines().map_while(Result::ok) {
+            if let Some(file) = &log_sink {
+                if let Ok(mut log) = file.lock() {
+                    let _ = log.write_line(&line);
+                }
+            }
             let _ = tx.send(UiEvent::Log {
                 server: name.to_string(),
                 line,
@@ -409,6 +512,28 @@ fn run_up(args: UpArgs) -> io::Result<()> {
     });
     let (tx, rx) = mpsc::channel();
     let mut children = Vec::new();
+    let log_sink = match &args.log_file {
+        Some(path) => Some(Arc::new(Mutex::new(RotatingLog::open(
+            path.clone(),
+            LOG_MAX_BYTES,
+            LOG_KEEP,
+        )?))),
+        None => None,
+    };
+    if let Some(sink) = &log_sink {
+        if let Ok(mut log) = sink.lock() {
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = log.write_line(&format!(
+                "=== dalctl up session at {now} ports login={} world={} game={} patch={} persist={} bind={} ===",
+                args.login_port,
+                args.world_port,
+                args.game_port,
+                args.patch_port,
+                args.persist,
+                args.bind
+            ));
+        }
+    }
 
     let common_args = |port: u16, admin_port: u16| -> Vec<String> {
         let mut a = vec![
@@ -434,6 +559,11 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             a.push("--channel-ips".to_string());
             a.push(channel_ips.clone());
         }
+        a.push("--bind".to_string());
+        a.push(args.bind.clone());
+        if args.verbose {
+            a.push("--debug-protocol".to_string());
+        }
         a
     };
 
@@ -445,6 +575,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             common_args(args.login_port, args.admin_login_port),
             tx.clone(),
             &mut children,
+            &log_sink,
         )?;
         spawn_server(
             "world",
@@ -452,6 +583,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             common_args(args.world_port, args.admin_world_port),
             tx.clone(),
             &mut children,
+            &log_sink,
         )?;
         spawn_server(
             "game",
@@ -459,6 +591,7 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             common_args(args.game_port, args.admin_game_port),
             tx.clone(),
             &mut children,
+            &log_sink,
         )?;
     } else {
         // PERSIST=0 is in-memory: login/world/game MUST share one process's
@@ -479,7 +612,12 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             args.admin_world_port.to_string(),
             "--admin-game-port".to_string(),
             args.admin_game_port.to_string(),
+            "--bind".to_string(),
+            args.bind.clone(),
         ];
+        if args.verbose {
+            all_args.push("--debug-protocol".to_string());
+        }
         if let Some(token) = &args.admin_token {
             all_args.push("--admin-token".to_string());
             all_args.push(token.clone());
@@ -493,7 +631,14 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             all_args.push("--channel-ips".to_string());
             all_args.push(channel_ips.clone());
         }
-        spawn_server("all", "dal_all", all_args, tx.clone(), &mut children)?;
+        spawn_server(
+            "all",
+            "dal_all",
+            all_args,
+            tx.clone(),
+            &mut children,
+            &log_sink,
+        )?;
     }
     if args.with_patch {
         let Some(game_dir) = &args.game_dir else {
@@ -511,12 +656,15 @@ fn run_up(args: UpArgs) -> io::Result<()> {
             patch_args.push("--duel-ini".to_string());
             patch_args.push(duel_ini.display().to_string());
         }
+        patch_args.push("--bind".to_string());
+        patch_args.push(args.bind.clone());
         spawn_server(
             "patch",
             "patch_server",
             patch_args,
             tx.clone(),
             &mut children,
+            &log_sink,
         )?;
     }
     drop(tx);
@@ -711,6 +859,14 @@ fn build_request(server: &str, input: &str) -> Result<(String, Value), String> {
                 return Err("usage: game broadcast <message...>".into());
             }
             req["message"] = json!(parts[1..].join(" "));
+        }
+        ("login" | "world" | "game", "set_verbose" | "verbose") => {
+            let Some(value) = parts.get(1) else {
+                return Err(format!("usage: {server} set_verbose on|off"));
+            };
+            let enabled = parse_bool_flag(value)?;
+            req["cmd"] = json!("set_verbose");
+            req["enabled"] = json!(enabled);
         }
         _ => {}
     }
@@ -921,7 +1077,7 @@ fn run_tui(
                                 if log_scroll > 0 {
                                     log_scroll = log_scroll.saturating_add(1);
                                 }
-                                while logs.len() > 1000 {
+                                while logs.len() > TUI_LOG_CAPACITY {
                                     logs.pop_front();
                                     if log_scroll > 0 {
                                         log_scroll = log_scroll.saturating_sub(1);
@@ -1115,6 +1271,45 @@ fn run_tui(
                                     continue;
                                 }
                                 history.push(line.clone());
+                                if line == "settings" || line == "verbose" || line.starts_with("verbose ") {
+                                    let req = if line == "settings" {
+                                        Ok(json!({"cmd": "status"}))
+                                    } else {
+                                        let arg = line.strip_prefix("verbose").unwrap_or("").trim();
+                                        if arg.is_empty() {
+                                            Err("usage: verbose on|off".to_string())
+                                        } else {
+                                            parse_bool_flag(arg)
+                                                .map(|enabled| json!({"cmd": "set_verbose", "enabled": enabled}))
+                                        }
+                                    };
+                                    match req {
+                                        Ok(req) => {
+                                            let endpoints = endpoints.clone();
+                                            let ui_tx = ui_tx.clone();
+                                            thread::spawn(move || {
+                                                let mut parts = Vec::new();
+                                                for (name, addr) in [
+                                                    ("login", endpoints.login.clone()),
+                                                    ("world", endpoints.world.clone()),
+                                                    ("game", endpoints.game.clone()),
+                                                ] {
+                                                    let client = AdminClient::new(addr, endpoints.token.clone());
+                                                    let text = match client.command(req.clone()) {
+                                                        Ok(resp) => resp.to_string(),
+                                                        Err(err) => format!("error: {err}"),
+                                                    };
+                                                    parts.push(format!("{name}: {text}"));
+                                                }
+                                                let _ = ui_tx.send(UiEvent::Response(parts.join(" | ")));
+                                            });
+                                        }
+                                        Err(err) => {
+                                            push_output(&mut output_lines, &format!("error: {err}"));
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let (server, rest) = resolve_command_target(&server_hint, &line);
                                 server_hint = server.clone();
                                 match build_request(&server, &rest) {
@@ -1240,6 +1435,8 @@ fn set_help_output(output_lines: &mut VecDeque<String>) {
         "world  set_cra <user> <amount> [char] | set_rank <user> <rank> [char]",
         "world  create_character|delete_character <user> <name> | list_characters <user>",
         "game   status | list_rooms | kick <user|character> | broadcast <message>",
+        "verbose on|off  (runtime payload hexdumps; credentials/tokens redacted)",
+        "settings        (show status/verbose of login, world and game)",
         "PgUp/PgDn scroll logs | Home top | End follow | wheel/drag scrollbar",
         "Drag log text to select & auto-copy | F2 toggles mouse capture",
         "clear | help | quit   (paste supported; F2-off restores terminal native selection)",

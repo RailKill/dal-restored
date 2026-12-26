@@ -4,10 +4,15 @@
 //! and `run_all` supervisor).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
+
+/// Number of recent log lines retained in memory for late `dalctl attach`
+/// consoles (per server process; `dal_all` shares one bus across services).
+pub const RING_CAPACITY: usize = 10_000;
 
 static DEBUG_PROTOCOL: AtomicBool = AtomicBool::new(false);
 
@@ -42,21 +47,38 @@ pub fn debug_protocol_enabled() -> bool {
     DEBUG_PROTOCOL.load(Ordering::Relaxed)
 }
 
-fn subscribers() -> &'static Mutex<Vec<Sender<String>>> {
-    static SUBS: OnceLock<Mutex<Vec<Sender<String>>>> = OnceLock::new();
-    SUBS.get_or_init(|| Mutex::new(Vec::new()))
+struct LogBus {
+    ring: VecDeque<String>,
+    subscribers: Vec<Sender<String>>,
 }
 
-/// Register a log subscriber. The returned receiver yields formatted lines.
-pub fn subscribe() -> std::sync::mpsc::Receiver<String> {
+fn bus() -> &'static Mutex<LogBus> {
+    static BUS: OnceLock<Mutex<LogBus>> = OnceLock::new();
+    BUS.get_or_init(|| {
+        Mutex::new(LogBus {
+            ring: VecDeque::with_capacity(RING_CAPACITY),
+            subscribers: Vec::new(),
+        })
+    })
+}
+
+/// Register a log subscriber and atomically snapshot the current run's buffered
+/// lines. Returning the snapshot while holding the same lock that late lines
+/// are appended under guarantees replay + live stream have no gap or duplicate.
+pub fn subscribe() -> (Vec<String>, Receiver<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    if let Ok(mut subs) = subscribers().lock() {
-        subs.push(tx);
-    }
-    rx
+    let snapshot = match bus().lock() {
+        Ok(mut guard) => {
+            guard.subscribers.push(tx);
+            guard.ring.iter().cloned().collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    (snapshot, rx)
 }
 
-/// Print one timestamped log line to stdout and notify subscribers.
+/// Print one timestamped log line to stdout, retain it in the replay ring, and
+/// notify subscribers.
 pub fn log(message: &str) {
     let timestamp = chrono::Local::now().format("%H:%M:%S%.3f");
     let line = format!("[{timestamp}] {message}");
@@ -65,8 +87,12 @@ pub fn log(message: &str) {
         let mut out = stdout.lock();
         let _ = writeln!(out, "{line}");
     }
-    if let Ok(mut subs) = subscribers().lock() {
-        subs.retain(|tx| tx.send(line.clone()).is_ok());
+    if let Ok(mut guard) = bus().lock() {
+        if guard.ring.len() >= RING_CAPACITY {
+            guard.ring.pop_front();
+        }
+        guard.ring.push_back(line.clone());
+        guard.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
     }
 }
 
@@ -168,5 +194,34 @@ pub fn log_hexdump_if(enabled: bool, data: &[u8]) {
         for line in hexdump(data).lines() {
             service_log(line);
         }
+    }
+}
+
+/// Opcodes whose payloads can contain passwords or session tokens. These are
+/// never hexdumped, even in verbose mode.
+pub fn is_sensitive_payload_opcode(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        crate::protocol::opcodes::OP_CREDENTIALS
+            | crate::protocol::opcodes::OP_KEY_EXCHANGE
+            | crate::protocol::opcodes::OP_GAME_REDIRECT
+    )
+}
+
+/// Log a packet payload hexdump when verbose protocol logging is enabled,
+/// redacting credential/token-bearing payloads by opcode.
+pub fn log_payload_if(opcode: u16, data: &[u8]) {
+    if !debug_protocol_enabled() {
+        return;
+    }
+    if is_sensitive_payload_opcode(opcode) {
+        service_log(&format!(
+            "        <payload redacted: opcode {opcode} credentials/token, {} bytes>",
+            data.len()
+        ));
+        return;
+    }
+    for line in hexdump(data).lines() {
+        service_log(line);
     }
 }

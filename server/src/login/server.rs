@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use serde_json::{json, Value};
 
-use crate::admin::{self, AdminHandler};
+use crate::admin::{self, AdminHandler, set_verbose};
 use crate::auth;
 use crate::config::{AdminArgs, CommonArgs, StorageArgs, DEFAULT_SQLITE_PATH};
 use crate::domain::now_unix;
@@ -68,7 +68,6 @@ struct LoginState {
     storage: Arc<dyn Storage>,
     persist: bool,
     ip: String,
-    debug_protocol: bool,
     connections: Mutex<HashMap<u64, Arc<Mutex<TcpStream>>>>,
     next_conn_id: AtomicU64,
 }
@@ -115,7 +114,7 @@ fn run_session(stream: &mut TcpStream, state: &LoginState) -> io::Result<()> {
             packet.opcode,
             packet.payload.len()
         ));
-        log::log_hexdump_if(state.debug_protocol, &packet.payload);
+        log::log_payload_if(packet.opcode, &packet.payload);
 
         if packet.opcode == OP_CREDENTIALS && !sent_result {
             sent_result = true;
@@ -286,7 +285,9 @@ fn admin_handler(state: Arc<LoginState>) -> AdminHandler {
                 "persist": state.persist,
                 "backend": state.storage.backend_name(),
                 "ip": state.ip,
+                "verbose": log::debug_protocol_enabled(),
             })),
+            "set_verbose" | "verbose" => set_verbose(req, "login"),
             "create_user" => {
                 let username = req
                     .get("username")
@@ -369,7 +370,6 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         storage,
         persist: args.storage.persist,
         ip: args.common.ip.clone(),
-        debug_protocol: args.common.debug_protocol,
         connections: Mutex::new(HashMap::new()),
         next_conn_id: AtomicU64::new(1),
     });
@@ -381,7 +381,7 @@ pub fn run_with_storage(args: &Args, storage: Arc<dyn Storage>) -> io::Result<()
         admin_handler(Arc::clone(&state)),
     )?;
 
-    let listener = net::bind_listener(args.port, "login");
+    let listener = net::bind_listener(args.port, "login", &args.common.bind);
     let handler: net::listener::ConnectionHandler =
         Arc::new(move |stream, addr| handle(stream, addr, Arc::clone(&state)));
     net::listener::accept_loop(listener, "login", handler)
