@@ -181,17 +181,22 @@ pub const OP_HERO_STATE: u16 = 1019; // 0x3FB
 /// sets app2+0x800 = 1. This is the packet that moves the client off hero
 /// selection into the game. RE candidate -- user test pending.
 pub const OP_LOAD_GAME: u16 = 1020; // 0x3FC
-/// Client -> game server: team-chat message, 50 B: `[u16 channel][char
-/// name;17][char message;31]`. Receive handler (case 0x3FD) mute-checks the
-/// name and renders `"name : message"` in the Team Chatting box; the mock
-/// echoes the payload back verbatim so the line appears.
-pub const OP_TEAM_CHAT: u16 = 1021; // 0x3FD
-/// Server -> client: chat/status line rendered in the gameplay chat box.
-/// Payload matches `build_team_chat(1, name, message)`:
-/// `[0x01][0x00][name;17 bytes][NUL-terminated message]`. Handler
-/// `FUN_00436250` case `0xBD2` -> `FUN_0040BBF0` displays
-/// `"name : message"` in the chat widget (pink status color).
-pub const OP_CHAT_STATUS: u16 = 3026; // 0xBD2
+/// Client -> game server: team-chat request, 50 B: `[u16 channel][char
+/// name;17][char message;31]`. The server validates/rewrites the payload and
+/// relays it to room members using this same opcode (so it is shared between
+/// request and broadcast directions). Client receive handler (case 0x3FD)
+/// mute-checks the name and renders `"name : message"` in the Team Chatting
+/// box.
+pub const OP_TEAM_CHAT_REQ: u16 = 1021; // 0x3FD
+/// Server -> client: generic chat line rendered in the active chat widget.
+/// Payload matches `build_chat_line(channel, name, message)`:
+/// `[channel u16 LE][name;17 bytes][NUL-terminated message]`. Handler
+/// `FUN_00436250` case `0xBD2` -> `FUN_0040BBF0`: `channel == 1` renders
+/// `"name : message"` (pink, stores `/r` target), `0x6501` (`[1]['e']`)
+/// renders `">>name : message"`, and `channel == 0x2600` (`[0]['&']`)
+/// renders a red error line. Used for system chat, broadcasts, and whisper
+/// delivery/echo.
+pub const OP_CHAT_LINE: u16 = 3026; // 0xBD2
 /// Client -> game server: hero-selection cancel, sent by the Cancel button
 /// on the hero selection screen (send site ~0x43C050, registered size 6).
 pub const OP_HERO_CANCEL_REQ: u16 = 2041; // 0x7F9
@@ -230,10 +235,19 @@ pub const OP_CHAT_UNRESTRICT: u16 = 1072; // 0x430
 
 // --- waiting-room roster ---------------------------------------------------
 
-/// Client -> server: general lobby chat message (name[17] + message at
-/// `+0x11`); server echoes the packet verbatim to every connected lobby
-/// client.
-pub const OP_GENERAL_CHAT: u16 = 1017; // 0x3F9
+/// Client -> server: lobby chat request (`[name;17][message; NUL-terminated]`).
+/// The server validates the message, rewrites the name from the authenticated
+/// character, and broadcasts the rebuilt payload to every connected client
+/// using this same opcode (shared between request and broadcast directions).
+pub const OP_LOBBY_CHAT_REQ: u16 = 1017; // 0x3F9
+/// Client -> server: whisper (2026 / `0x7EA`), variable length:
+/// `[sender name;17][target name;17][NUL-terminated message]` (send site
+/// `FUN_004098F0`, called for `/w` and `/r`). Server relays via
+/// [`OP_CHAT_LINE`] (3026): to the target as channel word `1` (`[1][0]`,
+/// renders `sender : msg` and sets the `/r` reply target), to the sender as
+/// channel word `0x6501` (`[1]['e']`, renders `>>target : msg`), and an
+/// offline/missing target error as `0x2600` (`[0]['&']` + target name).
+pub const OP_WHISPER_REQ: u16 = 2026; // 0x7EA
 
 /// Client -> server: change team request in waiting room.
 /// Payload: `u16` target team (0 = A, 1 = B).

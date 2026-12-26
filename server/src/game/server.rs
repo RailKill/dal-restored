@@ -24,11 +24,11 @@ use crate::protocol::credentials;
 use crate::protocol::payload::{self, Character};
 use crate::protocol::{
     OP_CHALLENGE, OP_CHANGE_TEAM_REQ, OP_CHANGE_TEAM_RES, OP_CHAT_RESTRICT,
-    OP_CHAT_STATUS, OP_CHAT_UNRESTRICT, OP_CHAT_USER_LIST_REFRESH_REQ,
+    OP_CHAT_LINE, OP_CHAT_UNRESTRICT, OP_CHAT_USER_LIST_REFRESH_REQ,
     OP_CHAT_USER_LIST_RES, OP_CLOSE_SLOT_REQ,
     OP_CLOSE_SLOT_RES, OP_ENTER_LOBBY_RES,
     OP_GAME_ENTER_ACK, OP_GAME_EXIT_REQ, OP_GAME_EXIT_RES, OP_GAME_REDIRECT, OP_GAME_START_REQ,
-    OP_GAME_START_RES, OP_GENERAL_CHAT, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES,
+    OP_GAME_START_RES, OP_LOBBY_CHAT_REQ, OP_GUILD_UPDATE, OP_HERO_CANCEL_REQ, OP_HERO_CANCEL_RES,
     OP_HERO_SELECT_REQ, OP_HERO_SELECT_RES, OP_HERO_STATE, OP_KEY_EXCHANGE, OP_LOADING_COMPLETE,
     OP_LOAD_GAME, OP_LOBBY_EXIT_REQ, OP_LOBBY_EXIT_RES, OP_LOBBY_JOIN_REQ, OP_LOCAL_SLOT_LATCH,
     OP_MAP_SELECT_REQ, OP_MAP_SELECT_RES, OP_MATCH_END, OP_MODIFY_ROOM_REQ, OP_MODIFY_ROOM_RES,
@@ -36,8 +36,8 @@ use crate::protocol::{
     OP_QUICK_JOIN_REQ, OP_QUICK_JOIN_RES, OP_READY_REQ, OP_RESULT_DATA, OP_RESULT_GO,
     OP_RESULT_REQ, OP_RESULT_SUBMIT, OP_ROOM_CONTENT_REQ, OP_ROOM_CREATE_REQ, OP_ROOM_CREATE_RES,
     OP_ROOM_JOIN_REQ, OP_ROOM_JOIN_RES, OP_ROOM_LIST_REQ, OP_ROOM_MEMBER_LIST,
-    OP_ROOM_PLAYER_BAN, OP_ROOM_ROSTER, OP_ROOM_ROW_TABLE, OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT,
-    OP_TIME_LIMIT_REQ,
+    OP_ROOM_PLAYER_BAN, OP_ROOM_ROSTER, OP_ROOM_ROW_TABLE, OP_SLOT_STATE, OP_STAGE_SYNC, OP_TEAM_CHAT_REQ,
+    OP_TIME_LIMIT_REQ, OP_WHISPER_REQ,
     OP_TIME_LIMIT_RES, OP_TUTORIAL_CANCEL, OP_TUTORIAL_REQ, OP_WAITING_ROOM_LIST,
 };
 use crate::random;
@@ -762,7 +762,7 @@ fn extract_chat_message(payload: &[u8], msg_offset: usize) -> Option<Vec<u8>> {
     Some(message.to_vec())
 }
 
-fn parse_general_chat(payload: &[u8]) -> Option<Vec<u8>> {
+fn parse_lobby_chat(payload: &[u8]) -> Option<Vec<u8>> {
     // [name;17 bytes][message; NUL-terminated]; name is ignored/rewritten by
     // the server so long client names cannot bypass validation.
     if payload.len() < 18 {
@@ -771,7 +771,7 @@ fn parse_general_chat(payload: &[u8]) -> Option<Vec<u8>> {
     extract_chat_message(payload, 17)
 }
 
-fn parse_team_chat(payload: &[u8]) -> Option<Vec<u8>> {
+fn parse_team_chat_req(payload: &[u8]) -> Option<Vec<u8>> {
     // [u16 channel][name;17 bytes][message; NUL-terminated]; channel/name are
     // rewritten from authenticated session/room state.
     if payload.len() < 20 {
@@ -780,7 +780,60 @@ fn parse_team_chat(payload: &[u8]) -> Option<Vec<u8>> {
     extract_chat_message(payload, 19)
 }
 
-fn build_general_chat(name: &str, message: &[u8]) -> Vec<u8> {
+/// Parse a 2026 whisper: `[sender;17][target;17][NUL-terminated message]`.
+/// The sender field is ignored/rewritten from the authenticated character;
+/// only the target name and validated message are returned.
+fn parse_whisper_req(payload: &[u8]) -> Option<(String, Vec<u8>)> {
+    if payload.len() < 35 {
+        return None;
+    }
+    let target_field = &payload[17..34];
+    let end = target_field.iter().position(|&b| b == 0).unwrap_or(17);
+    let target_bytes = &target_field[..end];
+    if target_bytes.is_empty()
+        || target_bytes
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7f || b == b' ')
+    {
+        return None;
+    }
+    let target = String::from_utf8_lossy(target_bytes).into_owned();
+    let message = extract_chat_message(payload, 34)?;
+    Some((target, message))
+}
+
+/// Locate a connected game client by character name (exact match first, then
+/// case-insensitive), excluding the sender. Returns `(client_id, name, stream)`.
+fn whisper_target(
+    state: &ServerState,
+    sender_id: u64,
+    target: &str,
+) -> Option<(u64, String, Arc<Mutex<TcpStream>>)> {
+    let clients = state.clients.lock().unwrap();
+    let mut case_insensitive = None;
+    for (&id, entry) in clients.iter() {
+        if id == sender_id || entry.character_name.is_empty() {
+            continue;
+        }
+        if entry.character_name == target {
+            return Some((
+                id,
+                entry.character_name.clone(),
+                Arc::clone(&entry.stream),
+            ));
+        }
+        if case_insensitive.is_none() && entry.character_name.eq_ignore_ascii_case(target) {
+            case_insensitive = Some((
+                id,
+                entry.character_name.clone(),
+                Arc::clone(&entry.stream),
+            ));
+        }
+    }
+    case_insensitive
+}
+
+fn build_lobby_chat(name: &str, message: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(17 + message.len() + 1);
     out.extend_from_slice(&chat_name_field(name));
     out.extend_from_slice(message);
@@ -788,7 +841,9 @@ fn build_general_chat(name: &str, message: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_team_chat(channel: u16, name: &str, message: &[u8]) -> Vec<u8> {
+/// Shared wire layout for `OP_TEAM_CHAT_REQ` (1021) and `OP_CHAT_LINE`
+/// (3026): `[u16 channel][name;17][NUL-terminated message]`.
+fn build_channel_chat(channel: u16, name: &str, message: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + 17 + message.len() + 1);
     out.extend_from_slice(&channel.to_le_bytes());
     out.extend_from_slice(&chat_name_field(name));
@@ -796,6 +851,24 @@ fn build_team_chat(channel: u16, name: &str, message: &[u8]) -> Vec<u8> {
     out.push(0);
     out
 }
+
+/// Team-chat reply/relay payload for `OP_TEAM_CHAT_REQ` (1021).
+fn build_team_chat(channel: u16, name: &str, message: &[u8]) -> Vec<u8> {
+    build_channel_chat(channel, name, message)
+}
+
+/// Server chat line payload for `OP_CHAT_LINE` (3026).
+fn build_chat_line(channel: u16, name: &str, message: &[u8]) -> Vec<u8> {
+    build_channel_chat(channel, name, message)
+}
+
+/// Whisper line tags in the `OP_CHAT_LINE` channel word. `0x0001` = incoming
+/// whisper (`[1][0]`, renders `sender : msg` and stores the `/r` reply
+/// target); `0x6501` = outgoing echo (`[1]['e']`, renders `>>target : msg`);
+/// `0x2600` = offline/missing target error (`[0]['&']` + target name).
+const CHAT_LINE_WHISPER_IN: u16 = 0x0001;
+const CHAT_LINE_WHISPER_ECHO: u16 = 0x6501;
+const CHAT_LINE_WHISPER_OFFLINE: u16 = 0x2600;
 
 /// Returns `(allowed, optional_notice_opcode)`; mutates rate-limit/mute state.
 fn chat_gate(state: &ServerState, client_id: u64) -> (bool, Option<u16>) {
@@ -1374,12 +1447,12 @@ fn warning_message(threshold_secs: u64) -> String {
 
 fn send_system_chat_to_room(state: &ServerState, room_index: u16, message: &str) {
     let body = build_team_chat(2, "[System]", message.as_bytes());
-    broadcast_to_room(state, room_index, OP_TEAM_CHAT, &body, None);
+    broadcast_to_room(state, room_index, OP_TEAM_CHAT_REQ, &body, None);
 }
 
 fn send_gameplay_warning_to_room(state: &ServerState, room_index: u16, message: &str) {
-    let body = build_team_chat(1, "[System]", message.as_bytes());
-    broadcast_to_room(state, room_index, OP_CHAT_STATUS, &body, None);
+    let body = build_chat_line(1, "[System]", message.as_bytes());
+    broadcast_to_room(state, room_index, OP_CHAT_LINE, &body, None);
 }
 
 /// Force-reset a timed-out PLAYING room: kick the active players out via
@@ -2633,8 +2706,8 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     );
                 }
             }
-            OP_GENERAL_CHAT => {
-                let Some(message) = parse_general_chat(&packet.payload) else {
+            OP_LOBBY_CHAT_REQ => {
+                let Some(message) = parse_lobby_chat(&packet.payload) else {
                     log::log(&format!(
                         "[game] !! malformed general chat dropped user={:?} len={}",
                         session.username,
@@ -2650,11 +2723,11 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     continue;
                 }
                 let character = session.selected_character().to_wire();
-                let body = build_general_chat(&character.name, &message);
-                broadcast_all(&session.state, OP_GENERAL_CHAT, &body);
+                let body = build_lobby_chat(&character.name, &message);
+                broadcast_all(&session.state, OP_LOBBY_CHAT_REQ, &body);
             }
-            OP_TEAM_CHAT => {
-                let Some(message) = parse_team_chat(&packet.payload) else {
+            OP_TEAM_CHAT_REQ => {
+                let Some(message) = parse_team_chat_req(&packet.payload) else {
                     log::log(&format!(
                         "[game] !! malformed team chat dropped user={:?} len={}",
                         session.username,
@@ -2696,7 +2769,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                         broadcast_to_room(
                             &session.state,
                             session.room_index.unwrap_or(0),
-                            OP_TEAM_CHAT,
+                            OP_TEAM_CHAT_REQ,
                             &body,
                             None,
                         );
@@ -2707,14 +2780,56 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                             &session.state,
                             session.room_index.unwrap_or(0),
                             channel as u8,
-                            OP_TEAM_CHAT,
+                            OP_TEAM_CHAT_REQ,
                             &body,
                             None,
                         );
                     }
                 } else {
                     let body = build_team_chat(2, &character.name, &message);
-                    session.send(OP_TEAM_CHAT, &body)?;
+                    session.send(OP_TEAM_CHAT_REQ, &body)?;
+                }
+            }
+            OP_WHISPER_REQ => {
+                let Some((target, message)) = parse_whisper_req(&packet.payload) else {
+                    log::log(&format!(
+                        "[game] !! malformed whisper dropped user={:?} len={}",
+                        session.username,
+                        packet.payload.len()
+                    ));
+                    continue;
+                };
+                let (allowed, notice) = chat_gate(&session.state, session.client_id);
+                if let Some(opcode) = notice {
+                    session.send(opcode, &[0u8; 4])?;
+                }
+                if !allowed {
+                    continue;
+                }
+                let character = session.selected_character().to_wire();
+                if character.name.eq_ignore_ascii_case(&target) {
+                    continue;
+                }
+                if let Some((_target_id, target_name, target_stream)) =
+                    whisper_target(&session.state, session.client_id, &target)
+                {
+                    let incoming = build_chat_line(CHAT_LINE_WHISPER_IN, &character.name, &message);
+                    let _ = send_shared(&target_stream, OP_CHAT_LINE, &incoming);
+                    let echo = build_chat_line(CHAT_LINE_WHISPER_ECHO, &target_name, &message);
+                    session.send(OP_CHAT_LINE, &echo)?;
+                    log::log(&format!(
+                        "[game] >> whisper from={:?} to={:?} len={}",
+                        character.name,
+                        target_name,
+                        message.len()
+                    ));
+                } else {
+                    let offline = build_chat_line(CHAT_LINE_WHISPER_OFFLINE, &target, b"");
+                    session.send(OP_CHAT_LINE, &offline)?;
+                    log::log(&format!(
+                        "[game] >> whisper target offline from={:?} target={:?}",
+                        character.name, target
+                    ));
                 }
             }
             OP_HERO_CANCEL_REQ => {
@@ -3112,8 +3227,8 @@ fn send_gameplay_system_chat(
     let Some(stream) = client_stream(state, client_id) else {
         return Ok(());
     };
-    let body = build_team_chat(1, "[System]", message.as_bytes());
-    send_shared(&stream, OP_CHAT_STATUS, &body)
+    let body = build_chat_line(1, "[System]", message.as_bytes());
+    send_shared(&stream, OP_CHAT_LINE, &body)
 }
 
 /// Validate and canonicalize a gameplay `0x14` subtype `7` pause/resume
@@ -3634,7 +3749,7 @@ fn normalize_admin_broadcast(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Send an admin broadcast as OP_CHAT_STATUS (3026). Every client screen pump
+/// Send an admin broadcast as OP_CHAT_LINE (3026). Every client screen pump
 /// (lobby, waiting room, hero select, loading, gameplay, and solo practice)
 /// falls back to FUN_00436250 for this opcode and renders `[System] : msg` in
 /// that screen's active chat widget. Returns the number of clients reached.
@@ -3646,10 +3761,10 @@ fn broadcast_system_message(state: &ServerState, message: &str) -> usize {
         .values()
         .map(|entry| Arc::clone(&entry.stream))
         .collect();
-    let body = build_team_chat(1, "[System]", message.as_bytes());
+    let body = build_chat_line(1, "[System]", message.as_bytes());
     let mut sent = 0usize;
     for stream in streams {
-        if send_shared(&stream, OP_CHAT_STATUS, &body).is_ok() {
+        if send_shared(&stream, OP_CHAT_LINE, &body).is_ok() {
             sent += 1;
         }
     }
@@ -3887,18 +4002,34 @@ mod tests {
 
     #[test]
     fn chat_payload_validation_and_rewriting() {
-        let general = build_general_chat("Alice", b"hello");
-        assert_eq!(general.len(), 17 + 5 + 1);
-        assert_eq!(parse_general_chat(&general).unwrap(), b"hello");
-        assert!(parse_general_chat(&general[..general.len() - 1]).is_none());
-        assert!(parse_general_chat(&build_general_chat("Alice", b"")).is_none());
-        assert!(parse_general_chat(&build_general_chat("Alice", b"a\nb")).is_none());
+        let lobby = build_lobby_chat("Alice", b"hello");
+        assert_eq!(lobby.len(), 17 + 5 + 1);
+        assert_eq!(parse_lobby_chat(&lobby).unwrap(), b"hello");
+        assert!(parse_lobby_chat(&lobby[..lobby.len() - 1]).is_none());
+        assert!(parse_lobby_chat(&build_lobby_chat("Alice", b"")).is_none());
+        assert!(parse_lobby_chat(&build_lobby_chat("Alice", b"a\nb")).is_none());
 
         let team = build_team_chat(1, "Alice", b"gl hf");
         assert_eq!(team.len(), 2 + 17 + 5 + 1);
-        assert_eq!(parse_team_chat(&team).unwrap(), b"gl hf");
-        assert!(parse_team_chat(&team[..team.len() - 1]).is_none());
-        assert!(parse_team_chat(&build_team_chat(1, "Alice", b"")).is_none());
+        assert_eq!(parse_team_chat_req(&team).unwrap(), b"gl hf");
+        assert!(parse_team_chat_req(&team[..team.len() - 1]).is_none());
+        assert!(parse_team_chat_req(&build_team_chat(1, "Alice", b"")).is_none());
+
+        let mut whisper = Vec::new();
+        whisper.extend_from_slice(&chat_name_field("Alice"));
+        whisper.extend_from_slice(&chat_name_field("Bob"));
+        whisper.extend_from_slice(b"hi");
+        whisper.push(0);
+        assert_eq!(parse_whisper_req(&whisper), Some(("Bob".to_string(), b"hi".to_vec())));
+        assert!(parse_whisper_req(&whisper[..whisper.len() - 1]).is_none());
+        let mut empty_target = Vec::new();
+        empty_target.extend_from_slice(&chat_name_field("Alice"));
+        empty_target.extend_from_slice(&chat_name_field(""));
+        empty_target.extend_from_slice(b"hi\0");
+        assert!(parse_whisper_req(&empty_target).is_none());
+        assert_eq!(&build_chat_line(CHAT_LINE_WHISPER_IN, "Alice", b"hi")[..2], &[1, 0]);
+        assert_eq!(&build_chat_line(CHAT_LINE_WHISPER_ECHO, "Bob", b"hi")[..2], &[1, b'e']);
+        assert_eq!(&build_chat_line(CHAT_LINE_WHISPER_OFFLINE, "Bob", b"")[..2], &[0, b'&']);
     }
 
     #[test]
@@ -4110,7 +4241,7 @@ mod tests {
         assert_eq!(warning_message(60), "Match ends in 1 minute.");
         assert_eq!(warning_message(10), "Match ends in 10 seconds.");
         for threshold in [3600u64, 600, 300, 60, 10] {
-            let body = build_team_chat(1, "[System]", warning_message(threshold).as_bytes());
+            let body = build_chat_line(1, "[System]", warning_message(threshold).as_bytes());
             assert!(body.len() <= 50, "3026 warning payload exceeds 50 B: {}", body.len());
             assert_eq!(body[0], 1);
             assert_eq!(body[1], 0);
@@ -4296,7 +4427,7 @@ mod tests {
             "A draw request is pending.",
             "Draw request already used.",
         ] {
-            let body = build_team_chat(1, "[System]", message.as_bytes());
+            let body = build_chat_line(1, "[System]", message.as_bytes());
             assert!(body.len() <= 50, "3026 payload too long: {}", body.len());
         }
     }
