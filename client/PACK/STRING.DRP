@@ -3153,7 +3153,7 @@ Common
 LOAD_DATA = DNL_DATA.DRD
 
 // ¸ÊÆÄÀÏ
-LOAD_MAPCOUNT = 2
+LOAD_MAPCOUNT = 4
 LOAD_MAP_1 = First_Blood(Original).DRR
 LOAD_KEY_1 = 1
 LOAD_MAP_2 = Bridgehead(Original).DRR

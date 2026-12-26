@@ -1,0 +1,3261 @@
+asshole
+bitch
+babi
+cock
+cunt
+ejaculate
+fuck
+jackass
+jerk
+nipple
+orgasm
+penis
+prick
+shit
+slut
+testicle
+vagina
+whore
+bayag
+bogli
+bwiset
+etits
+gago
+hayop
+kepyas
+kike
+libog
+peste
+pokpok
+puday
+puta
+puwit
+tanga
+tangina
+tite
+ugok
+ungas
+tangna
+blowjob 
+bondage 
+clit 
+cornhole 
+cunnilingus 
+defecation 
+dick 
+douche 
+fags 
+fellatio 
+horny 
+pussy 
+twat 
+tukmol
+burat
+pota
+potah
+putang
+tang
+tarugo
+burnik
+pekpek
+kupal
+pucha
+puki
+pubo
+teteng
+tamod
+tarantado
+betlog
+kantot
+kantutan
+kantutin
+kantut
+keps
+tikol
+kitong
+tamud
+pwet
+sex
+kadyotin
+semen
+tae
+taena
+leche
+kiki
+bulbul
+jakol
+masturbate
+hindot
+dyoga
+tado
+boobs
+juging
+baklog
+kadyotan
+dyuging
+pakshet
+pakyou
+salsal
+chupa
+pisot
+koljax
+bengbang
+brocha
+laplapan
+chugchugan
+lampungan
+baktong
+tingil
+tinggil
+sibak
+tamuran
+chupchup
+kasta
+kangkang
+shet
+yagballs
+sagbot
+hiyas
+puyas
+indot
+laspagin
+bornik
+fingerin
+utong
+boljak
+benjot
+mahader
+himud
+totnak
+cheebye
+lanjiao
+KNN
+fuk
+konek
+fark
+jiao
+nabei
+nabeh
+kannina
+virgin
+KNS
+Suck
+Ianjiao
+CCB
+Fucking
+Fucker
+Fcuker
+Fcuk
+anus
+anal
+biotch
+chinky
+clit
+clitoras
+clitorial
+spunk
+cum
+knickers
+g-string
+hooters
+faggy
+condom
+pussy
+spliff
+marijuana
+cocain
+weed
+joint
+blunts
+hemp
+boobies
+breasts
+pakkie
+shitty
+paki
+negro
+fak
+slag
+piss
+pubes
+pubic
+tosser
+twat
+prostitute
+bastard
+tampon
+tampax
+asshole
+assfuck
+arse
+beotch
+biatch
+bitchy
+chinks
+chink
+cocklicker
+cockring
+cocksmoker
+cocksniffer
+cocksuck
+cocksucker
+cocksucking
+dicface
+dick
+dickbrain
+dickchode
+dickhead
+dicklick
+dicklicker
+dicktaster
+dicktease
+dickteaser
+dickteasing
+dickwad
+dickwarmer
+dickweed
+dike
+dikk
+dildo
+dildofucker
+dildofuckers
+dildofuckerz
+dildos
+dildoz
+dilldo
+dilldos
+ejacuation
+ejacuations
+ejacul
+ejaculates
+ejaculating
+ejaculation
+ejaculatory
+ejakulation
+fucck
+fuccker
+fucckin
+fuccking
+fuccwitme
+fucd
+fucface
+fucka
+fuckable
+fuckathon
+fuckbuddy
+fucked
+fuckedsideways
+fuckedup
+fuckedupanddown
+fuckedupndown
+fuckee
+fucken
+fuckface
+fuckfest
+fuckfiend
+fuckhead
+fuckhole
+fuckin
+fuckish
+fuckme
+fuckmeister
+fuckmonkey
+fuckoff
+fucks
+fuckster
+fucktard
+fuckup
+fuckwit
+fuckyou
+fucoff
+fucq
+fucqdat
+fucqdis
+fucqu
+fuct
+fuctup
+fucxyou
+fucya
+fucyou
+fucyoubich
+fudgehole
+fudgepackerr
+fugly
+fuking
+funbags
+fuqew
+fuqu
+fuque
+furbox
+furburger
+g-spot
+gay
+gook
+guk
+guck
+kissmyass
+kister
+knobgobbler
+knoblicker
+knobmuncher
+knobnibbler
+knobsucker
+knobswallower
+knobtease
+knobteaser
+knobteasing
+knobtickler
+knockers
+kreme
+kukluxklan
+kum
+kumchot
+kumdrink
+kumlick
+kumm
+motherfucker
+motherfuckers
+motherfucking
+penile
+penisbreath
+penispump
+penisring
+penus
+peterbeater
+phallation
+phallus
+phonesex
+phuck
+phucker
+phucking
+phuckmeister
+phucku
+phuckyou
+phuk
+phukt
+phuq
+phuque
+phuquer
+niga
+nigas
+nega
+negas
+nigger
+nigga
+niggaz
+spic
+spics
+vag
+pillowbiter
+fag
+faggot
+faggit
+homo
+lesbo
+boob 
+prick 
+fvck 
+heroine 
+castrate 
+ass-hole
+[END]
+
+//로드할 튜토리얼 맵파일
+    
+    
+MAPFILE   =  Tutorial.DRR
+//영웅 캐릭터 이름
+HERO      = "리옌 로터스"
+
+//이동 미션 1/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    CONTROL_LOCK
+    //오브젝트 시작 위치
+    OBJECT_START = Team1
+    //오브젝트 움직이기( 유닛명, 이동지역, 카메라 효과(T) )
+    MOVE_OBJECT = "리옌 로터스" Move1 TRUE
+    //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+    CREATE_OBJECT = "튜토리얼이동" "마법진1" Move2 24
+    ALERT_AREA = Move2
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      OP = OR
+      //해당 지역 체크(체크 지역, 유닛명)
+      CHECK_AREA = Move1 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 1 "</>Order Lien to move to the blue circle.\nIn order to move your character,\nRIGHT-CLICK the destination you want to go."
+      //타이머 작동(타이머 ID)
+      CONTROL_UNLOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 1
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      GAME_PLAY
+      RUN_TIMER = 1
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_AREA = Move2 "리옌 로터스"
+    }
+    
+    EXECUTE
+    {
+      //오브젝트 제거(유닛명)
+      DIE_OBJECT = "마법진1"
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>Very well.\nYou can easily issue a move command by RIGHT-CLICK on the land."
+      STOP_TIMER = 1
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 2
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 2
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 1 18
+    }
+    
+    EXECUTE
+    {
+		  RUN_TIMER = 1
+      DISPLAY_MSGBOX = 3 "</>First, check your cursor and do RIGHT-CLICK on the blue circle.\nThen your character will move to designated area."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 2 2
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+}
+
+//이동 미션 2/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move2
+    RUN_TIMER = 1
+    RUN_TIMER = 10
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 2
+    }
+    EXECUTE
+    {
+      //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+      CONTROL_UNLOCK
+      CREATE_OBJECT = "튜토리얼이동" "마법진2" Move3 24
+      ALERT_AREA = Move3
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 1 "</>Now let's order Lien to move the spot\nthat can't be seen at one sight."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      RUN_TIMER = 2
+      CONTROL_LOCK
+      GAME_PLAY
+      //해당지역으로 카메라 움직이기 ( 지역, 머무는 시간, 속도, 되돌아 올지 여부 )
+      MOVE_CAMERA = Move3 2 30 TRUE
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 2 5
+    }
+    EXECUTE
+    {
+      CONTROL_UNLOCK
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>In order to find the destination,\nmove your cursor to the top edge of the screen.\nAs the screen is scrolling, order Lien to move to another blue circle."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 2
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      //해당 지역 체크(체크 지역, 유닛명)
+      CHECK_AREA = Move2_2 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 3 "</>As Lien moves, you can see the black fog is disappearing.\nThis shrinkage means you have gained the vision of that area."
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 3
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      //해당 지역 체크(체크 지역, 유닛명)
+      CHECK_AREA = Move3 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "마법진2"
+      MESSAGE = "</C=ffccff>Kara's word was so implicational.."
+      MESSAGE = "</C=ffccff>But his prediction is always perfect."
+      CONTROL_LOCK
+      RUN_TIMER = 3
+      STOP_TIMER = 2
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 20
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 4 "</>Press [SPACE BAR] then screen will move to your character.\nFind the blue circle then do RIGHT-CLICK on it."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 4
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+}
+
+//공격 미션/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move3
+    CONTROL_UNLOCK
+    DISPLAY_MSGBOX = 1 "</>Good.\nNow let me introduce an attack part to you."
+    GAME_PAUSE
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 1
+      CONTROL_LOCK
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 2
+    }
+    EXECUTE
+    {
+      //해당지역으로 카메라 움직이기 ( 지역, 머무는 시간, 속도, 되돌아 올지 여부 )
+      MOVE_CAMERA = Move4 2 30 TRUE
+      //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+      CREATE_OBJECT = "좀비" "유적파수꾼" Move4 7
+      CREATE_OBJECT = "튜토리얼공격" "마법진3" Move4 24
+      ALERT_AREA = Move4
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 5
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>Order Lien to perform an attack the monster.\nTo order a attack command,\npoint your cursor to the target, then RIGHT-CLICK on it."
+      STOP_TIMER = 1
+      CONTROL_UNLOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      RUN_TIMER = 2
+      GAME_PLAY
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER 2 5
+      CHECK_DIE_OBJECT = "유적파수꾼"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Hmm, there are sentinels to protect grave robbers."
+      MESSAGE = "</C=ffccff>But they are no match for me."
+      DIE_OBJECT = "마법진3"
+      CONTROL_LOCK
+      RUN_TIMER = 3
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 3 "</>Move the screen carefully, then do RIGHT-CLICK on the monster."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "리옌 로터스"
+    }
+    EXECUTE
+    {
+      RUN_TIMER = 10
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 10 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 12 "</>You died.\nRetry mission."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 12
+    }
+    EXECUTE
+    {
+      GAME_PLAY
+      AGAIN_MISSION
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 2
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+  
+}
+
+//공격이동 미션/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move4
+    GAME_PAUSE
+    DISPLAY_MSGBOX = 1 "</>Great! It's time go to the next step.\nNow let's learn the Attack-Move command."
+    CONTROL_UNLOCK
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 1
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      GAME_PLAY
+      RUN_TIMER = 1
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 1
+    }
+    EXECUTE
+    {
+      //해당지역으로 카메라 움직이기 ( 지역, 머무는 시간, 속도, 되돌아 올지 여부 )
+      MOVE_CAMERA = Move5 2 30 TRUE
+      //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+      CREATE_OBJECT = "부패한 늑대" "유적파수꾼1" Move5 7
+      CREATE_OBJECT = "스내퍼" "유적파수꾼2" Move5_2 7
+      CREATE_OBJECT = "퓨전비스트" "유적파수꾼3" Move5_3 7
+      CREATE_OBJECT = "튜토리얼공격" "마법진4" Move5 24
+      ALERT_AREA = Move5
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 6
+    }
+    EXECUTE
+    {
+      CONTROL_UNLOCK
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>We found the hostile monster group.\nIn large scale battle, personal attack command is usually not useful.\nIn this case, use the Attack-Move command instead."
+      ALERT_AREA = Move5
+      STOP_TIMER = 1
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 2
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 3 "</>Press [A] key then cursor will be changed to attack signal.\nCLICK with attack signal on the land nearing RED CIRCLE."
+      STOP_TIMER = 1
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 3
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      RUN_TIMER = 2
+      GAME_PLAY
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      OP = OR
+      CHECK_DIE_OBJECT = "유적파수꾼1"
+      CHECK_DIE_OBJECT = "유적파수꾼2"
+      CHECK_DIE_OBJECT = "유적파수꾼3"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 4 "</>Attack-Move command is similar with move command.\nHowever there is a still different usage.\nAttack-Move command orders your character to search & destroy.\nIt means your character will attack any hostile units that come in your way."
+      STOP_TIMER = 2
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "유적파수꾼1"
+      CHECK_DIE_OBJECT = "유적파수꾼2"
+      CHECK_DIE_OBJECT = "유적파수꾼3"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>It looks alot."
+      RUN_TIMER = 3
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 2
+    }
+    EXECUTE
+    {
+      //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+      CREATE_OBJECT = "바인" "유적파수꾼4" Move5_4 7
+      MESSAGE = "</C=aaccff>The intruder of Benalish's tomb! Get out of here!"
+      MESSAGE = "</C=aaccff>The thing you can find here is nothing but DEATH!"
+      ALERT_AREA = Move5_4
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 4
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Ha! I think you are nothing but a puppet."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "유적파수꾼4"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Hmph, did you think you could defeat me?"
+      LEVEL_UP = "리옌 로터스" 2
+      DIE_OBJECT = "마법진4"
+      RUN_TIMER = 4
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 5 "</>In order to order Attack-Move,\npress [A] key and CLICK a land nearing red circle."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 4 3
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 6 "</>Lien just gained a level and a skill point is given.\nYou can learn a skill by CLICKING on flickering button which is in bottom of the screen."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 6
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 7 "</>Soul Bound skill can be used on a enemy to deal great damage."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 7
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 5
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "리옌 로터스"
+    }
+    EXECUTE
+    {
+      RUN_TIMER = 10
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 10 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 12 "</>You died..\nRetry mission."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 12
+    }
+    EXECUTE
+    {
+      GAME_PLAY
+      AGAIN_MISSION
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 2
+    }
+    EXECUTE
+    {
+      CONTROL_LOCK
+      NEXT_MISSION
+    }
+  }
+  
+}
+
+//체력회복 미션/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move5
+    GAME_PAUSE
+    CONTROL_UNLOCK
+    DISPLAY_MSGBOX = 1 "</>Lien is injured through the continuous battle,\nso let's recover his life by using an item."
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      FINISH_ITEM_COOLTIME = "[T] 붉은 산호초 물약"
+      RUN_TIMER = 1
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 2
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>Press [V] key then to open the shop window.\nBuy a red potion by the RIGHT-CLICKING on it."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      GAME_PLAY
+      FLICKER_ON = ID_PANEL_MARKET ID_CHECKBUTTON_CATEGORY4
+      RUN_TIMER = 2
+    }
+  }
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 3 "</>Open the shop window by pressing [V] key,\nand find red potion, do RIGHT-CLICK on it."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_UI = ID_PANEL_MARKET ID_CHECKBUTTON_CATEGORY4 
+    }
+    EXECUTE
+    {
+      FLICKER_OFF = ID_PANEL_MARKET ID_CHECKBUTTON_CATEGORY4
+      FLICKER_ON = ID_PANEL_MARKET ID_BUTTON_ITEM1
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_INVENTORY_ITEM = "[T] 붉은 산호초 물약"
+    }
+    EXECUTE
+    {
+      STOP_TIMER = 2
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM1
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_INVEN_ITEM_1
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 4 "In order to use an item, you must move it to the equipment tab.\nYou can equip any inventory's item by using RIGHT-CLICK."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "[T] 붉은 산호초 물약"
+    }
+    EXECUTE
+    {
+      STOP_TIMER = 2
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_INVEN_ITEM_1
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM1
+      STOP_TIMER = 3
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 5 "</>CLICK the red potion in the equipment tab to drink it."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+      CHECK_CLICK_UI = ID_PANEL_PLAY_MAIN ID_BUTTON_INVEN_ITEM_1 RIGHT
+    }
+    EXECUTE
+    {
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_INVEN_ITEM_1
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_1
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_2
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_3
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_4
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_5
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_6
+    }
+  }
+    EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 3
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 5
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 4
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_HP = "리옌 로터스" 99
+      CHECK_TIMER = 4 2
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 6 "</>Excellent.\nIn order to activate the item's ability, you should equip the item first."
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM1
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_1
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_2
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_3
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_4
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_5
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_ITEM_6
+      FLICKER_OFF = ID_PANEL_MARKET ID_CHECKBUTTON_CATEGORY4
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_INVEN_ITEM_1
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 6
+    }
+    
+    EXECUTE
+    {
+      RUN_TIMER = 5
+      SCREEN_FADE = OUT
+      GAME_PLAY
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 2
+    }
+    EXECUTE
+    {
+      CONTROL_LOCK
+      NEXT_MISSION
+    }
+  }
+
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 3 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 3
+      DISPLAY_MSGBOX = 7 "</>Place a potion in the equipment tab.\nDo RIGHT-CLICK on the potion to pick up,\nthen CLICK it again on the equipment tab to place."
+    }
+  }
+
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 4 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 4
+      DISPLAY_MSGBOX = 8 "</>Now it's time to use the potion.\nCLICK on the potion in your equipment tab."
+    }
+  }
+
+}
+
+//스킬 사용/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    //오브젝트 시작 위치
+    SCREEN_FADE = IN
+    OBJECT_START = Move6
+    JUMP_OBJECT = "리옌 로터스" Move6
+    MOVE_CAMERA = Move6 0 30 FALSE
+    //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+    CREATE_OBJECT = "튜토리얼이동" "마법진5" Move7 24
+    CONTROL_UNLOCK
+    GAME_PAUSE
+    DISPLAY_MSGBOX = 1 "</>Move to the blue circle on the east."
+    ALERT_AREA = Move7
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      //해당 지역 체크(체크 지역, 유닛명)
+      CHECK_AREA = Move7 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Oops. A dead end!"
+      MESSAGE = "</C=ffccff>However, the pillar on the way was weird."
+      RUN_TIMER = 1
+      DIE_OBJECT = "마법진5"
+      CREATE_OBJECT = "튜토리얼이동" "마법진6" Move6_2 24
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //해당 지역 체크(체크 지역, 유닛명)
+      CHECK_DIE_OBJECT = "마법진5"
+      CHECK_AREA = Move6_2 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      CREATE_OBJECT = "베히모스" "유적스위치" Move7 7
+      DIE_OBJECT = "마법진6"
+      CREATE_OBJECT = "튜토리얼공격" "마법진11" Move7 24
+      MESSAGE = "</C=ffccff>?!"
+      MESSAGE = "</C=ffccff>I think it would be work with a skill.."
+      RUN_TIMER = 2
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 2 2
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>Did you use the skill point?\nIf you did not, CLICK on the cross to learn a skill."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 3 "</>Use the skill on the pillar. You can activate it through the skill.\nCLICK on the skill icon.\nWhen the cursor changed to skill signal, CLICK it again on the pillar."
+    }
+  }
+  
+
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 3
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 4 "</>- H I N T -\n[W] key is the hot key of the skill."
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 3
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_2
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "유적스위치"
+    }
+    EXECUTE
+    {
+      CREATE_OBJECT = "베인트 내파" "내파" Move7 24
+      MESSAGE = "</C=ffccff>Hidden stairs!"
+      MESSAGE = "</C=ffccff>I'm sure this tomb hides something."
+      MESSAGE = "</C=ffccff>As the Kara wishes!"
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_2
+      DIE_OBJECT = "마법진11"
+      RUN_TIMER = 4
+      STOP_TIMER = 2
+      STOP_TIMER = 3
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 18
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 5 "</>Press [W], then CLICK on the target."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 4 3
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "내파"
+      SCREEN_FADE = OUT
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 4 5
+    }
+    EXECUTE
+    {
+      CONTROL_LOCK
+      NEXT_MISSION
+    }
+  }
+  
+}
+
+//아이템 취득/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move8
+    MOVE_CAMERA = Move8 0 200 FALSE
+    JUMP_OBJECT = "리옌 로터스" Move8
+    ALERT_AREA = Move8
+    RUN_TIMER = 7
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 7 1
+    }
+    
+    EXECUTE
+    {
+      SCREEN_FADE = IN
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 7 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PAUSE
+      CONTROL_UNLOCK
+      DISPLAY_MSGBOX = 1 "</>Can you see the glittering object in front of you?\nIt is the item which has a magical power."
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 1
+      CONTROL_LOCK
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 2
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 2 "</>Order a Move command to lien to the item.\nLien will move towards then pick that item."
+      CONTROL_UNLOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      RUN_TIMER = 2
+      GAME_PLAY
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_INVENTORY_ITEM = "권능의 반지"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Is this ring..?"
+      STOP_TIMER = 2
+      RUN_TIMER = 3
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 2
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      CONTROL_UNLOCK
+      DISPLAY_MSGBOX = 3 "</>Excellent\nWhen you acquire an item, it will be placed your inventory immediately,\nBut as I have explained, the item is not activated because it is still in inventory, yet."
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 3
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 4 "</>Bring the item to the equipment tab by using RIGHT-CLICK."
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 4
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "권능의 반지"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>…what the hell is it?"
+      STOP_TIMER = 4
+      RUN_TIMER = 5
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 2
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>I do not come here for finding this crap!"
+      MESSAGE = "</C=ffccff>Something.. there must be a something special."
+      MESSAGE = "</C=ffccff>I swear.."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 6
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      CONTROL_UNLOCK
+      DISPLAY_MSGBOX = 5 "</>This ring boosts your character's all attributes a bit.\nAs Lien said, this ring has tiny options,\nbut this little difference can even rule the game, too."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 5
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 6 "</>Lien is not satisfied with this ring.\nFurthermore he must find the thing what Kara have said.\nSo let's continue the exploration."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 6
+    }
+    EXECUTE
+    {
+      //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+      CREATE_OBJECT = "튜토리얼이동" "마법진7" Move9 24
+      MOVE_CAMERA = Move9 2 50 TRUE
+      ALERT_AREA = Move9
+      GAME_PLAY
+      RUN_TIMER = 6
+      CONTROL_LOCK
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 6 5
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 7 "</>Move to the blue circle which connects to the heart of the ruins."
+      GAME_PAUSE
+      CONTROL_UNLOCK
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 7
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "권능의 반지"
+      //해당 지역 체크(체크 지역, 유닛명)
+      CHECK_AREA = Move9 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "마법진7"
+      CONTROL_LOCK
+      SCREEN_FADE = OUT
+      RUN_TIMER = 8
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 8 2
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 8 "</>Check the glittering materials then do RIGHT-CLICK on it."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 4 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 4
+      DISPLAY_MSGBOX = 9 "</>Place the item from your inventory to the equipment tab.\nRIGHT-CLICK on the ring, then CLICK again on the equipment tab."
+    }
+  }
+
+}
+
+//마법 방어 물약 사용/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    JUMP_OBJECT = "리옌 로터스" Move10
+    SCREEN_FADE = IN
+    OBJECT_START = Move10
+    ALERT_AREA = Move10
+    //오브젝트 움직이기( 유닛명, 이동지역, 카메라 효과(T) )
+    MOVE_OBJECT = "리옌 로터스" Move10_2 TRUE
+    RUN_TIMER = 1
+    CREATE_OBJECT = "튜토리얼안티" "내파3" Move10_3 7
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 0.5
+    }
+    EXECUTE
+    {
+      CREATE_OBJECT = "[T] 악령" "악령" Move10_3 24
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 4
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "악령"
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_AREA = Move10_2 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>This is a trap."
+      MESSAGE = "</C=ffccff>How can I break through it.."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 8
+    }
+    EXECUTE
+    {
+      CONTROL_UNLOCK
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 1 "</>Lien just found a magical trap.\nYou need a special item to protect from this kind of magical attack."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 2 "</>Now we learn these 2 items which are most important in the DAL."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      FINISH_ITEM_COOLTIME = "[T] 마법방어 물약"
+      DISPLAY_MSGBOX = 3 "</>Press [V] key to open the shop window.\nDo RIGHT-CLICK on violet potion in order to purchase it."
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 3
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 2
+      FLICKER_ON = ID_PANEL_MARKET ID_BUTTON_ITEM2
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      OP = OR
+      CHECK_INVENTORY_ITEM = "[T] 마법방어 물약"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 4 "</>Bring potion to the equipment tab, then CLICK on it to use."
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM2
+      STOP_TIMER = 2
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "[T] 마법방어 물약"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 5 "</>Use the potion in the equipment tab by CLICKING."
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM2
+      STOP_TIMER = 2
+      STOP_TIMER = 3
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      RUN_TIMER = 3
+      GAME_PLAY
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 5
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 6
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_MP = "리옌 로터스" 91 IN
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Great! I can pass the path, now!"
+      STOP_TIMER = 6
+      RUN_TIMER = 4
+      //오브젝트 생성(오브젝트, 오브젝트 이름, 이동 지역, 포스)
+      CREATE_OBJECT = "튜토리얼이동" "마법진8" Move11 24
+      ALERT_AREA = Move11
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 4 2
+    }
+    EXECUTE
+    {
+      CONTROL_UNLOCK
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 6 "</>It was great as Lien said.\nThis used item is called as Anti-Magic Potion.\nYour character can counter enemies' powerful skills with this potion."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 6
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 7 "</>This potion is one of essential items in DAL.\nSo please know the method to use this potion."
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 7
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 4 4
+      CHECK_AREA = Move11 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "마법진8"
+      RUN_TIMER = 5
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 2
+    }
+    EXECUTE
+    {
+      CONTROL_LOCK
+      NEXT_MISSION
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 8 "</>Press [V] key then do RIGHT-CLICK on the violet potion."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 3 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 3
+      DISPLAY_MSGBOX = 9 "</>Bring the potion in your inventory to the equipment tab.\nDo RIGHT-CLICK on the potion to pick,\nthen click once again on the equipment tab."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 6 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 6
+      DISPLAY_MSGBOX = 10 "</>It's time to use the potion.\nCLICK on the potion in the equipment tab."
+    }
+  }
+  
+}
+
+//마법 해제/////////////////////////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move11
+    GAME_PAUSE
+    MOVE_CAMERA = Move12 2 50 TRUE
+    DISPLAY_MSGBOX = 1 "</>The ruins' engine switch was found.\nThrough using Lien's skill, make it work."
+    CREATE_OBJECT = "튜토리얼공격" "마법진12" Move12 24
+    CREATE_OBJECT = "베히모스2" "유적스위치2" Move12 7
+    ALERT_AREA = Move12
+    CONTROL_UNLOCK
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 1
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_MP = "리옌 로터스" 81 IN
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>It can't be..!! My skill is blocked?"
+      STOP_TIMER = 1
+      RUN_TIMER = 2
+      RUN_TIMER = 8
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 2 2
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 2 "</>Lien's skill is ignored!\nNow let's find the way to break enemy's anti-magic protection."
+      CONTROL_UNLOCK
+      GAME_PAUSE
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      FINISH_ITEM_COOLTIME = "[T] 마법해제 주문서"
+      DISPLAY_MSGBOX = 3 "</>Press [V] button to open the shop window.\nIn the shop window, you can buy the white scroll item by RIGHT-CLICKing on it."
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 3
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      FLICKER_ON = ID_PANEL_MARKET ID_BUTTON_ITEM3
+      RUN_TIMER = 3
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_INVENTORY_ITEM = "[T] 마법해제 주문서"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 4 "</>Move the item to equipment tab."
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM3
+      STOP_TIMER = 3
+      RUN_TIMER = 4
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "[T] 마법해제 주문서"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 5 "</>Do LEFT CLICK on it. Cursor will be changed to skill signal.\nPoint the cursor to the pillar then CLICK on it."
+      STOP_TIMER = 3
+      STOP_TIMER = 4
+      FLICKER_OFF = ID_PANEL_MARKET ID_BUTTON_ITEM3
+      RUN_TIMER = 5
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 5
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_MP = "리옌 로터스" 41 IN
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 6 "</>Great. You have dispelled the switch's protection.\nNow, make a skill to destroy the switch."
+      STOP_TIMER = 5
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 6
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 6
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_2
+      
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "유적스위치2"
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "마법진12"
+      MESSAGE = "</C=ffccff>Easy work for me!"
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_2
+      STOP_TIMER = 6
+      RUN_TIMER = 7
+      CONTROL_LOCK
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 7 2
+    }
+    EXECUTE
+    {
+      SCREEN_FADE = OUT
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 7 4
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 1 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 1
+      DISPLAY_MSGBOX = 7 "</>Order your character to move closer from the target,\nthen press [W] key to cast your skill."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 3 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 3
+      DISPLAY_MSGBOX = 8 "</>Press [V] key to open the shop window,\nand then purchase the white scroll item."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 4 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 4
+      DISPLAY_MSGBOX = 9 "</>Bring the scroll from your inventory to the equipment tab.\nDo RIGHT-CLICK on the scroll,\nthen do CLICK on the equipment tab."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 5 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 5
+      DISPLAY_MSGBOX = 10 "</>You should use the scroll on the target unit.\nDo CLICK on the equipped scroll,\nthen do CLICK again on the target."
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 6 22
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 6
+      DISPLAY_MSGBOX = 11 "</>It is a time to test your skill.\nNow your character's skill will work normally."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 6
+      CHECK_TIMER = 6 22 IN
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 6
+      DISPLAY_MSGBOX = 12 "</>Your skill is in cooldown.\nPlease wait.."
+    }
+  }
+
+}
+
+//아이템 조합/////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move13
+    SCREEN_FADE = IN
+    JUMP_OBJECT = "리옌 로터스" Move13
+    MOVE_CAMERA = Move13 0 30 FALSE
+    GAME_PAUSE
+    DISPLAY_MSGBOX = 1 "</>Skillfully done. It works!\nWith your help, we have reached the place which has different atmosphere.\nMaybe a special thing awaits you beyond the magic circle."
+    ALERT_AREA = Move13
+    CONTROL_UNLOCK
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_ITEM_COUNT = "권능의 반지" 2
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Hm? This ring… Is this the same one?"
+      MESSAGE = "</C=ffccff>.. No. something is different."
+      CONTROL_LOCK
+      RUN_TIMER = 1
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 2
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      CONTROL_UNLOCK
+      DISPLAY_MSGBOX = 2 "</>Some item can improve its power through a combination.\nThe obtained ring also can be combined."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 2
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 3 "</>Let us try a simple combination.\nBefore doing the combination, press [C] key to open the combination window."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 3
+    }
+    EXECUTE
+    {
+      //타이머 작동(타이머 ID)
+      GAME_PLAY
+      RUN_TIMER = 2
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 2 4
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 4 "</>Discharge the equipped ring to the inventory, and combine those two rings into one.\nPress [F] key. The combination will complete by searching recipes automatically."
+    }
+  }
+  
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 4
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      RUN_TIMER = 3
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_AUTO_COMBINATION
+      
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_INVENTORY_ITEM = "지배자의 반지"
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_AUTO_COMBINATION
+      DISPLAY_MSGBOX = 5 "</>It looks your combining is finished.\nEquip the combined item to activate its ability."
+      STOP_TIMER = 2
+      STOP_TIMER = 3
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      //메세지 박스를 클릭하기 전까지는 이하 조건들은 체크 되지 않는다.(체크할 메세지 박스 id)
+      CHECK_CLICK_MSGBOX 5
+    }
+    EXECUTE
+    {
+      RUN_TIMER = 4
+      CREATE_OBJECT = "튜토리얼이동" "마법진9" Move14 24
+      GAME_PLAY
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "지배자의 반지"
+      CHECK_AREA = Move14 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      CREATE_OBJECT = "베인트 내파" "내파2" Move14 24
+      DIE_OBJECT = "마법진9"
+      STOP_TIMER = 3
+      RUN_TIMER = 5
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 1
+    }
+    EXECUTE
+    {
+      DIE_OBJECT = "내파2"
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 2
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>This ring has this function."
+      MESSAGE = "</C=ffccff>The thing I want to find should be out there..!"
+      CONTROL_LOCK
+      SCREEN_FADE = OUT
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 5 4
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 3 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 3
+      DISPLAY_MSGBOX = 6 "</>Try a combination by using your rings.\nYou need two rings to combine.\nPrepare one pair of ring in your inventory, then press [F] key."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_SLOT_ITEM = "지배자의 반지"
+    }
+    EXECUTE
+    {
+      STOP_TIMER = 3
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 4 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 4
+      DISPLAY_MSGBOX = 7 "</>After finished the combination, put it back to the equipment tab to activate its power.\nEquip the ring and move to the blue circle."
+    }
+  }
+
+}
+
+//궁극기 시전/////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move15
+    SCREEN_FADE = IN
+    JUMP_OBJECT = "리옌 로터스" Move15
+    //오브젝트 움직이기( 유닛명, 이동지역, 카메라 효과(T) )
+    MOVE_OBJECT = "리옌 로터스" Move15_2 TRUE
+    ALERT_AREA = Move15_3
+    CREATE_OBJECT = "베히모스3" "영석" Move15_3 7
+    RUN_TIMER = 1
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_AREA = Move15_2 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>Ah.. is this?"
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 8
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>A spirit stone?"
+      MESSAGE = "</C=ffccff>I believed this had been disappeared many times ago."
+      MESSAGE = "</C=ffccff>How this great Quintessence!"
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 1 12
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      LEVEL_UP = "리옌 로터스" 3
+      DISPLAY_MSGBOX = 1 "</>Lien just got an additional skill point.\nNow he can use Revenant skill.\nThis one is the most powerful skill of his."
+      CONTROL_UNLOCK
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 1
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 2 "Cast his exceed skill to destroy the stone."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 2
+    }
+    
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 3 "</>- H I N T -\nYou can rank up the skill with this hot key, [ALT+R]."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX 3
+    }
+    
+    EXECUTE
+    {
+      GAME_PLAY
+      FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_4
+      RUN_TIMER = 2
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_HP = 영석 99 IN
+    }
+    EXECUTE
+    {
+      FLICKER_OFF = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_4
+      STOP_TIMER = 2
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "영석"
+    }
+    EXECUTE
+    {
+      MESSAGE = "</C=ffccff>I got it! Stone's power shall be mine!"
+      MESSAGE = "</C=ffccff>But this is getting not good.."
+      MESSAGE = "</C=ffccff>The ruin is started to collapse! I must escape!"
+      STOP_TIMER = 2
+      CONTROL_LOCK
+      RUN_TIMER = 3
+      //오브젝트 움직이기( 유닛명, 이동지역, 카메라 효과(T) )
+      MOVE_OBJECT = "리옌 로터스" Move15_3 TRUE
+    }
+  }
+  
+  EVENT
+  {
+	  RUN = LOOP
+    CONDITION
+    {
+      CHECK_TIMER = 2 18
+    }
+    EXECUTE
+    {
+		  RUN_TIMER = 2
+      DISPLAY_MSGBOX = 4 "</>You should destroy a spirit stone by using the Revenant skill.\nPress [R] key then CLICK on area around the stone."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 3
+    }
+    EXECUTE
+    {
+      SCREEN_FADE = OUT
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 3 5
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+  
+}
+//포탈 시전/////////////////////////////////////////////////////////////////////////////////
+MISSION
+{
+  START
+  {
+    OBJECT_START = Move15_3
+    FLICKER_ON = ID_PANEL_PLAY_MAIN ID_BUTTON_SKILL_5
+    SCREEN_FADE = IN
+    JUMP_OBJECT = "리옌 로터스" Move15_3
+    ALERT_AREA = Move15_3
+    CREATE_OBJECT = "튜토리얼 데미지" "스킬" Move15_3 7
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_HP = "리옌 로터스" 21 IN
+    }
+    EXECUTE
+    {
+      ENABLE_TOWNPORTAL
+      //게임정지
+      GAME_PAUSE
+      CONTROL_UNLOCK
+      DISPLAY_MSGBOX = 1 "</>Lien is in danger!\nIn this situation, you can escape to safe place by pressing [Z] key."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 1
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 2 "Prepare to press [Z] key."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 2
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 3 "ARE YOU READY?"
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 3
+    }
+    EXECUTE
+    {
+      //게임플레이
+      GAME_PLAY
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_DIE_OBJECT = "리옌 로터스"
+    }
+    EXECUTE
+    {
+      RUN_TIMER = 10
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 10 4
+    }
+    EXECUTE
+    {
+      GAME_PAUSE
+      DISPLAY_MSGBOX = 11 "</>You must press [Z] key quickly in dangerous situation."
+    }
+  }
+
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 11
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 12 "</>Your character is dead.\nRetry the mission."
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 12
+    }
+    EXECUTE
+    {
+      GAME_PLAY
+      SCREEN_FADE = OUT
+      RUN_TIMER = 2
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_TIMER = 2 2
+    }
+    EXECUTE
+    {
+      AGAIN_MISSION
+    }
+  }
+  
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_AREA = Base1 "리옌 로터스"
+    }
+    EXECUTE
+    {
+      DISPLAY_MSGBOX = 6 "</>You just finished all the missions in the tutorial stage.\nCongratulations!"
+    }
+  }
+  EVENT
+  {
+    CONDITION
+    {
+      CHECK_CLICK_MSGBOX = 6
+    }
+    EXECUTE
+    {
+      NEXT_MISSION
+    }
+  }
+  
+}
+[END]
+</C=ff0000>Siege PVP MODE
+</C=00ff00>PVM MODE
+[END]
+Strength
+Dexterity
+Intelligence
+Guardian deity
+Common
+[END]
+Trainee
+Private
+Private 1st
+2nd Light Infantry
+1st Light Infantry
+3rd Heavy Infantry
+2nd Heavy Infantry
+1st Heavy Infantry
+5th Infantry Corporal
+4th Infantry Corporal
+3rd Infantry Corporal
+2nd Infantry Corporal
+1st Infantry Corporal
+5th Elite Soldier
+4th Elite Soldier
+3rd Elite Soldier
+2nd Elite Soldier
+1st Elite Soldier   
+5th Elite Corporal
+4th Elite Corporal
+3rd Elite Corporal
+2nd Elite Corporal
+1st Elite Corporal
+5th Guardsman
+4th Guardsman
+3rd Guardsman
+2nd Guardsman
+1st Guardsman
+5th Guardsman Leader
+4th Guardsman Leader
+3rd Guardsman Leader
+2nd Guardsman Leader
+1st Guardsman Leader
+5th Page
+4th Page
+3rd Page
+2nd Page
+1st Page
+5th Knight
+4th Knight
+3rd Knight
+2nd Knight
+1st Knight
+5th Kinght Officer
+4th Kinght Officer
+3rd Kinght Officer
+2nd Kinght Officer
+1st Kinght Officer
+5th Heavy Knight
+4th Heavy Knight
+3rd Heavy Knight
+2nd Heavy Knight
+1st Heavy Knight
+5th Heavy Knight Officer
+4th Heavy Knight Officer
+3rd Heavy Knight Officer
+2nd Heavy Knight Officer
+1st Heavy Knight Officer
+5th Royal Kinght
+4th Royal Kinght
+3rd Royal Kinght
+2nd Royal Kinght
+1st Royal Kinght
+5th Royal Kinght Leader
+4th Royal Kinght Leader
+3rd Royal Kinght Leader
+2nd Royal Kinght Leader
+1st Royal Kinght Leader
+5th Paladin
+4th Paladin
+3rd Paladin
+2nd Paladin
+1st Paladin
+5th Paladin Leader
+4th Paladin Leader
+3rd Paladin Leader
+2nd Paladin Leader
+1st Paladin Leader
+5th Sub-Captain
+4th Sub-Captain
+3rd Sub-Captain
+2nd Sub-Captain
+1st Sub-Captain
+5th Captain
+4th Captain
+3rd Captain
+2nd Captain
+1st Captain
+5th Central Commander
+4th Central Commander
+3rd Central Commander
+2rd Central Commander
+1st Central Commander
+3rd Centurion
+2nd Centurion
+1st Centurion
+2nd High Centurion
+1st High Centurion
+General
+Commander
+[END]
+No guardian deity
+30 minutes passed
+40 minutes passed
+50 minutes passed
+60 minutes passed
+[END]
+Welcome to Darkness And Light SEA Open Beta Testing.
+Please visit www.DarknessAndLightSEA.com for more information.
+Please send your feedback to [ feedback@DarknessAndLightSEA.com ]
+Darkness And Light is a PvP Strategy Siege Game.
+The four races in Darkness And Light are Vampire, Hunter, Mage and Werewolf.
+Increasing strength will add more life and improve life regeneration.
+Increasing dexterity will add more defense and improve avoid rate.
+Increasing intelligence will add more mana, improve mana regeneration and hit rate.
+Heroes with mount will have faster movement.
+The three primary attributes are Strength, Dexterity and Intelligence.
+Attack speed can be improved up to 0.3 seconds.
+Some item increases attack speed but decreases hit rate.
+Additional gold bonus will be given when an opposition hero is killed.
+Leaving halfway through the game will earn you a Dishonor point.
+Day/night cycle is 6 minutes. Vampires have increased sight radius during the night.
+Combat Boots is a must have item which improves movement speed tremendously.
+Your character's life and mana can be replenished at respective base's sanctuary.
+It is not advisable to go near enemy's sanctuary.
+You are unable to attack friendly units.
+Hero's primary attributes are shown as a Hammer(STR), a Bow(DEX) and a Wand(INT).
+Press Z key to teleport back to base. This skill is best used when you are near death.
+Use the "G" key to create mini map signals.
+Press C key to see combination list.
+Skill Hot keys are Q, W, E and R.
+Use [SHIFT+Right Click] to move items between item slot and inventory.
+Use [SHIFT+Command] to place waypoint commands. Your character will carry out your commands one after the other.
+Use the mouse wheel to zoom in and out.
+Press S key to stop your character's action.
+Press H key to hold your character's position.
+Press V key to pop up item shop window.
+Item slots' hot keys are [1~6].
+Personal item slots' hot keys are F1 and F2.
+Press [CTRL+F3, F4] keys to group your units.
+[END]
+Offensive, sexual and abusive representations are not allowed in the game.
+[END]
+Unable to apply to the Hero units.
+Unable to apply to the Vampire race.
+Unable to apply to the Mage race.
+Unable to apply to the Hunter race.
+Unable to apply to the Werewolf race.
+Unable to apply to the common race.
+Unable to apply to the guardian deity.
+Unable to apply to the general unit.
+Unable to apply to the neutral units.
+Unable to apply to the buildings.
+Unusable object.
+Unable to apply to the trees.
+Unable to apply to the items.
+Unable to apply to yourself.
+Unable to apply to the enemy units.
+Unable to apply to the friendly units.
+Unable to apply to the invulnerable units.
+The target has spell immunity. Unable to apply.
+Unable to apply to the corpses.
+Unable to apply to the illusions.
+Unable to apply to the summoned units.
+Can be applied on only illusions.
+Can be applied on only summoned units.
+The state does not allow to use of the skill.
+The skill is not learned.
+Not enough Mana.
+Selected skill is in cooldown.
+Your life cannot be replenished no more.
+Your mana cannot be replenished no more.
+Your life and mana cannot be replenished no more.
+Unable to apply to the flying units.
+Unable to apply to the Melee units.
+Unable to apply to the Ranged units.
+Unable to apply to the STR units.
+Unable to apply to the DEX units.
+Unable to apply to the INT units.
+Unable to apply to the Sentry Guards.
+Unable to attack the invulnerable units.
+Unable to attack the trees.
+Unable to attack the items.
+Unable to attack the flying unit.
+Unable to attack the Melee units.
+Unable to attack the Ranged units.
+Unable to attack the STR units.
+Unable to attack the DEX units.
+Unable to attack the INT units.
+[END]
+Vampire
+Mage
+Hunter
+Werewolf
+Common
+[END]
+// 데이터 파일
+LOAD_DATA = DNL_DATA.DRD
+
+// 맵파일
+LOAD_MAPCOUNT = 2
+LOAD_MAP_1 = First_Blood(Original).DRR
+LOAD_KEY_1 = 1
+LOAD_MAP_2 = Bridgehead(Original).DRR
+LOAD_KEY_2 = 2
+LOAD_MAP_3 = InnerShrine.DRR
+LOAD_KEY_3 = 3
+LOAD_MAP_4 = Neo_Frontier.DRR
+LOAD_KEY_4 = 4
+
+// PVM 맵파일
+PVM_MAPCOUNT = 3
+PVM_MAP_1 = BATTLEOFSEA_DARKNESS.DRR
+PVM_KEY_1 = 5
+PVM_MAP_2 = BATTLEOFSEA_LIGHT.DRR
+PVM_KEY_2 = 6
+PVM_MAP_3 = CARAVAN.DRR
+PVM_KEY_3 = 7
+
+// TUTORIAL 맵파일
+TUTORIAL_MAPCOUNT = 1
+TUTORIAL_MAP_1 = Tutorial.DRR
+TUTORIAL_KEY_1 = 1000
+
+// LOGO
+LOGO_COUNT = 2
+LOGO1_TEXTURE = AS.DDS
+LOGO1_SOUND = ASIASOFT.OGG
+LOGO2_TEXTURE = LOGO.DDS
+
+// 폰트 정보
+// OUTLINE 0(외곽선 없음), 1(그림자), 2(검은외곽선)
+FONT_COUNT = 7
+
+FONT1_SIZE = 10
+FONT1_NAME = ARIAL.TTF
+FONT1_INDEX = 0
+FONT1_OUTLINE = 2
+FONT1_BOLD1 = 0
+FONT1_BOLD2 = 0
+FONT1_GAP1 = -1
+FONT1_GAP2 = -2
+
+FONT2_SIZE = 8
+FONT2_NAME = ARIAL.TTF
+FONT2_INDEX = 0
+FONT2_OUTLINE = 2
+FONT2_BOLD1 = 0
+FONT2_BOLD2 = 0
+FONT2_GAP1 = -1
+FONT2_GAP2 = -2
+
+FONT3_SIZE = 10
+FONT3_NAME = ARIAL.TTF
+FONT3_INDEX = 0
+FONT3_OUTLINE = 2
+FONT3_BOLD1 = 1
+FONT3_BOLD2 = 0
+FONT3_GAP1 = -1
+FONT3_GAP2 = -2
+
+FONT4_SIZE = 10
+FONT4_NAME = ARIAL.TTF
+FONT4_INDEX = 0
+FONT4_OUTLINE = 0
+FONT4_BOLD1 = 0
+FONT4_BOLD2 = 0
+FONT4_GAP1 = 0
+FONT4_GAP2 = 0
+
+FONT5_SIZE = 8
+FONT5_NAME = ARIAL.TTF
+FONT5_INDEX = 0
+FONT5_OUTLINE = 0
+FONT5_BOLD1 = 0
+FONT5_BOLD2 = 0
+FONT5_GAP1 = 0
+FONT5_GAP2 = 0
+
+FONT6_SIZE = 10
+FONT6_NAME = ARIAL.TTF
+FONT6_INDEX = 0
+FONT6_OUTLINE = 0
+FONT6_BOLD1 = 1
+FONT6_BOLD2 = 0
+FONT6_GAP1 = 0
+FONT6_GAP2 = 0
+
+FONT7_SIZE = 30
+FONT7_NAME = ARIAL.TTF
+FONT7_INDEX = 0
+FONT7_OUTLINE = 0
+FONT7_BOLD1 = 1
+FONT7_BOLD2 = 0
+FONT7_GAP1 = 3
+FONT7_GAP2 = 2
+
+[END]
+Guardian
+Freak
+Gangster
+Bandit
+Wicked
+Swindler
+Devil
+[END]

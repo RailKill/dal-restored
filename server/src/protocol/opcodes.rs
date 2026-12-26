@@ -331,6 +331,14 @@ pub const OP_LOADING_COMPLETE: u16 = 1012; // 0x3F4
 /// player's sorted score record (`+0x54..+0x6C`), `+0x1C..+0x1D` a
 /// `FUN_00560E9C` tick/random word pair.
 pub const OP_RESULT_SUBMIT: u16 = 1013; // 0x3F5
+/// Client -> server: match-end notice from the gameplay screen's draw /
+/// auto-cancel transition. Registered size 4: little-endian code
+/// `4` = draw accepted, `5` = auto game cancel (one or more players
+/// disconnected). The client transitions directly to the waiting-room page
+/// (gameplay tick state 3, jump-table cases 4/5) while keeping the same
+/// room membership, so the server must reset the room to WAITING and push
+/// fresh 1007/1008 after the fade.
+pub const OP_MATCH_END: u16 = 1035; // 0x40B
 /// Multiplexed stage sync (0x3F7): loading-screen sync (sub 0/1/2) and, once
 /// loading is complete, the gameplay command-batch channel. Sub-opcode =
 /// u32 at payload[+0x00] on the loading screen (handler: loading-screen pump

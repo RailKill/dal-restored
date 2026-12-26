@@ -17,7 +17,10 @@ use package::{
     check_patched_client, default_version, package_client, package_server, repo_root, stage_client,
     write_patched_client,
 };
-use patch::build_patched_client;
+use patch::{
+    build_patched_client, build_patched_innershrine_mapinfo, build_patched_packagelist,
+    build_patched_string_drp,
+};
 
 fn main() {
     if let Err(err) = run() {
@@ -102,15 +105,28 @@ fn run() -> Result<(), String> {
                 check_patched_client(&root)?;
                 let (run, patch) = build_patched_client(&root)?;
                 let data_pack = patch::build_patched_data_pack(&root)?;
+                let string_drp = build_patched_string_drp(&root)?;
+                let innershrine = build_patched_innershrine_mapinfo(&root)?;
+                let packagelist = build_patched_packagelist(&root)?;
                 println!("DAL.run            {}", patch::sha256_hex(&run));
                 println!("DALPatch.run       {}", patch::sha256_hex(&patch));
                 println!("PACK/DATA_PACK.DRP {}", patch::sha256_hex(&data_pack));
+                println!("PACK/STRING.DRP    {}", patch::sha256_hex(&string_drp));
+                println!(
+                    "PACK/INNERSHRINE_MAPINFO.DRP {}",
+                    patch::sha256_hex(&innershrine)
+                );
+                println!("PACKAGELIST.DRL    {}", patch::sha256_hex(&packagelist));
                 println!("client files match the reproducible patch pipeline");
             } else {
-                let (run_sha, patch_sha, pack_sha) = write_patched_client(&root)?;
+                let (run_sha, patch_sha, pack_sha, string_sha, inner_sha, plist_sha) =
+                    write_patched_client(&root)?;
                 println!("wrote client/DAL.run            {run_sha}");
                 println!("wrote client/DALPatch.run       {patch_sha}");
                 println!("wrote client/PACK/DATA_PACK.DRP {pack_sha}");
+                println!("wrote client/PACK/STRING.DRP    {string_sha}");
+                println!("wrote client/PACK/INNERSHRINE_MAPINFO.DRP {inner_sha}");
+                println!("wrote client/PACKAGELIST.DRL    {plist_sha}");
             }
             Ok(())
         }

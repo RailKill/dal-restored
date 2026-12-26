@@ -942,6 +942,23 @@ pub fn gameplay_command_batch_with_time(slot: u8, time: f32, commands: &[Vec<u8>
     out
 }
 
+/// 1015 gameplay control command `0x14` with subtype `7` (pause/resume) or
+/// `9` (draw request/accept/decline). Wire layout: `[0x14][0x08][subtype]
+/// [0x00][word4 LE][word6 LE]`.
+/// * subtype 7: `word4` = actor slot, `word6` = 0 pause / 1 resume.
+/// * subtype 9: `word4` = action (1 request, 2 accept, 3 decline/timeout),
+///   `word6` = actor slot.
+pub fn gameplay_control_command(subtype: u8, word4: u16, word6: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(0x14);
+    out.push(0x08);
+    out.push(subtype);
+    out.push(0x00);
+    out.extend_from_slice(&word4.to_le_bytes());
+    out.extend_from_slice(&word6.to_le_bytes());
+    out
+}
+
 /// 1015 gameplay command 0x14 subtype 10 -- mark `slot` ready. Payload
 /// `[0x14][0x08][0x0a][0x00][word notify=0 LE][word slot LE]`. Handler
 /// `FUN_0048e9f0` copies `word+4`/`word+6` into the local event; event

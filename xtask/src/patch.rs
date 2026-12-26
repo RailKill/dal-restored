@@ -21,6 +21,22 @@ pub const PRISTINE_DATA_PACK_SHA: &str =
 pub const PATCHED_DATA_PACK_SHA: &str =
     "cee6155fe621cbfdb2e6e69cb771a0b37a2d1e76d6ecc9644961e7dfd228de90";
 
+pub const PRISTINE_STRING_DRP_SHA: &str =
+    "3433d0b08975e434a5991fb96e376116652b9342da08c1d0a64027ce51ee4f0b";
+pub const PATCHED_STRING_DRP_SHA: &str =
+    "0bb2c3f1f8aa74d4e3ecc3c6fd364829bc79f12036c77ec130b5fbc3c9f64b00";
+
+pub const PRISTINE_INNERSHRINE_MAPINFO_SHA: &str =
+    "6f2c9f8798242b5a1fc2abe540bbbc3f003c176ddfcd3d43c1d22831bddd2a65";
+pub const PATCHED_INNERSHRINE_MAPINFO_SHA: &str =
+    "50b27739a09d2901f50f4c1a2f6d3fa9a406575b20e4d127813b004cea16e947";
+
+pub const PRISTINE_PACKAGELIST_SHA: &str =
+    "d3d3156c2d4c9faf18028ddf0f8be71553cbee9cc6ebe6b32af4bc650d9ba45e";
+pub const PATCHED_PACKAGELIST_SHA: &str =
+    "24c2deceb405e80edf2e10fee3421ff8114f485b8073436830e07fecbd4ed4fc";
+
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -335,6 +351,152 @@ pub fn build_patched_data_pack(root: &Path) -> Result<Vec<u8>, String> {
     if sha != PATCHED_DATA_PACK_SHA {
         return Err(format!(
             "patched DATA_PACK.DRP SHA-256 mismatch: {sha} (expected {PATCHED_DATA_PACK_SHA})"
+        ));
+    }
+    Ok(data)
+}
+
+const STRING_DRP_MAP_LOAD_OLD: &[u8] = b"LOAD_MAPCOUNT = 2\r\n\
+LOAD_MAP_1 = First_Blood(Original).DRR\r\n\
+LOAD_KEY_1 = 1\r\n\
+LOAD_MAP_2 = Bridgehead(Original).DRR\r\n\
+LOAD_KEY_2 = 2\r\n\
+LOAD_MAP_3 = InnerShrine.DRR\r\n\
+LOAD_KEY_3 = 3\r\n\
+LOAD_MAP_4 = Neo_Frontier.DRR\r\n\
+LOAD_KEY_4 = 4\r\n";
+
+const STRING_DRP_MAP_LOAD_NEW: &[u8] = b"LOAD_MAPCOUNT = 4\r\n\
+LOAD_MAP_1 = First_Blood(Original).DRR\r\n\
+LOAD_KEY_1 = 1\r\n\
+LOAD_MAP_2 = Bridgehead(Original).DRR\r\n\
+LOAD_KEY_2 = 2\r\n\
+LOAD_MAP_3 = InnerShrine.DRR\r\n\
+LOAD_KEY_3 = 3\r\n\
+LOAD_MAP_4 = Neo_Frontier.DRR\r\n\
+LOAD_KEY_4 = 4\r\n";
+
+/// Produce the patched `PACK/STRING.DRP` bytes from the tracked pristine copy.
+/// Raises `LOAD_MAPCOUNT` 2 -> 4 so InnerShrine (key 3) and Neo_Frontier
+/// (key 4) are loaded into the mode-0 PVP map list.
+pub fn build_patched_string_drp(root: &Path) -> Result<Vec<u8>, String> {
+    let path = root.join("tools").join("pristine").join("STRING.DRP");
+    let orig = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sha = sha256_hex(&orig);
+    if sha != PRISTINE_STRING_DRP_SHA {
+        return Err(format!(
+            "{}: unexpected pristine SHA-256 {sha}",
+            path.display()
+        ));
+    }
+    if orig.windows(STRING_DRP_MAP_LOAD_OLD.len()).filter(|w| *w == STRING_DRP_MAP_LOAD_OLD).count() != 1 {
+        return Err("STRING.DRP: expected map-load block not found exactly once".into());
+    }
+    let mut data = Vec::with_capacity(orig.len() + STRING_DRP_MAP_LOAD_NEW.len() - STRING_DRP_MAP_LOAD_OLD.len());
+    let pos = orig
+        .windows(STRING_DRP_MAP_LOAD_OLD.len())
+        .position(|w| w == STRING_DRP_MAP_LOAD_OLD)
+        .ok_or_else(|| "STRING.DRP: map-load block missing".to_string())?;
+    data.extend_from_slice(&orig[..pos]);
+    data.extend_from_slice(STRING_DRP_MAP_LOAD_NEW);
+    data.extend_from_slice(&orig[pos + STRING_DRP_MAP_LOAD_OLD.len()..]);
+    let sha = sha256_hex(&data);
+    if sha != PATCHED_STRING_DRP_SHA {
+        return Err(format!(
+            "patched STRING.DRP SHA-256 mismatch: {sha} (expected {PATCHED_STRING_DRP_SHA})"
+        ));
+    }
+    Ok(data)
+}
+
+/// `PACK/INNERSHRINE_MAPINFO.DRP` map block starts at offset 0x68100. Its first
+/// header string is the waiting-room dropdown name; change `InnerShrine` ->
+/// `Inner Shrine` (+1 byte) and update the block trailing MD5. Because the
+/// map block grows by one byte, the matching logical entry in PACKAGELIST.DRL
+/// (InnerShrine.DRR) gets its block length field bumped too.
+const INNERSHRINE_MAPINFO_BLOCK_OFFSET: usize = 0x68100;
+
+/// Produce the patched `PACK/INNERSHRINE_MAPINFO.DRP` bytes from the pristine copy.
+pub fn build_patched_innershrine_mapinfo(root: &Path) -> Result<Vec<u8>, String> {
+    let path = root
+        .join("tools")
+        .join("pristine")
+        .join("INNERSHRINE_MAPINFO.DRP");
+    let orig = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sha = sha256_hex(&orig);
+    if sha != PRISTINE_INNERSHRINE_MAPINFO_SHA {
+        return Err(format!(
+            "{}: unexpected pristine SHA-256 {sha}",
+            path.display()
+        ));
+    }
+    let off = INNERSHRINE_MAPINFO_BLOCK_OFFSET;
+    if orig.len() < off + 41 {
+        return Err("INNERSHRINE_MAPINFO.DRP: file too small".into());
+    }
+    let old_tail = md5_16(&orig[off..orig.len() - 16]);
+    if orig[orig.len() - 16..] != old_tail {
+        return Err("INNERSHRINE_MAPINFO.DRP: pristine trailing MD5 does not match block".into());
+    }
+    let old_len = u32::from_le_bytes(orig[off + 8..off + 12].try_into().unwrap());
+    if old_len != 12 || &orig[off + 12..off + 24] != b"InnerShrine\0" {
+        return Err("INNERSHRINE_MAPINFO.DRP: unexpected display-name header".into());
+    }
+    let new_len = u32::from_le_bytes(orig[off + 24..off + 28].try_into().unwrap());
+    if new_len != 13 || &orig[off + 28..off + 41] != b"INNER SHRINE\0" {
+        return Err("INNERSHRINE_MAPINFO.DRP: unexpected second header string".into());
+    }
+    let mut data = Vec::with_capacity(orig.len() + 1);
+    data.extend_from_slice(&orig[..off + 8]);
+    data.extend_from_slice(&13u32.to_le_bytes());
+    data.extend_from_slice(b"Inner Shrine\0");
+    data.extend_from_slice(&orig[off + 24..]);
+    let body = data.len() - 16;
+    let tail = md5_16(&data[off..body]);
+    data[body..].copy_from_slice(&tail);
+    let sha = sha256_hex(&data);
+    if sha != PATCHED_INNERSHRINE_MAPINFO_SHA {
+        return Err(format!(
+            "patched INNERSHRINE_MAPINFO.DRP SHA-256 mismatch: {sha} (expected {PATCHED_INNERSHRINE_MAPINFO_SHA})"
+        ));
+    }
+    Ok(data)
+}
+
+/// Produce the patched `PACKAGELIST.DRL` bytes from the pristine copy:
+/// bump record 6362 (logical `InnerShrine.DRR`) block length 0x1f45c8 ->
+/// 0x1f45c9 to match the +1 byte added to INNERSHRINE_MAPINFO.DRP.
+pub fn build_patched_packagelist(root: &Path) -> Result<Vec<u8>, String> {
+    let path = root.join("tools").join("pristine").join("PACKAGELIST.DRL");
+    let orig = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let sha = sha256_hex(&orig);
+    if sha != PRISTINE_PACKAGELIST_SHA {
+        return Err(format!(
+            "{}: unexpected pristine SHA-256 {sha}",
+            path.display()
+        ));
+    }
+    const RECORD_INDEX: usize = 6362;
+    let rec_off = 4 + RECORD_INDEX * 32;
+    if rec_off + 32 > orig.len() {
+        return Err("PACKAGELIST.DRL: record out of range".into());
+    }
+    let field = |idx: usize| -> u32 {
+        u32::from_le_bytes(orig[rec_off + idx * 4..rec_off + idx * 4 + 4].try_into().unwrap())
+    };
+    if field(0) != 0xde03_1860
+        || field(1) != 0x315b_2947
+        || field(6) != 0x001f_45c8
+        || field(7) != 0x0006_8100
+    {
+        return Err("PACKAGELIST.DRL: unexpected InnerShrine record".into());
+    }
+    let mut data = orig;
+    data[rec_off + 24..rec_off + 28].copy_from_slice(&0x001f_45c9u32.to_le_bytes());
+    let sha = sha256_hex(&data);
+    if sha != PATCHED_PACKAGELIST_SHA {
+        return Err(format!(
+            "patched PACKAGELIST.DRL SHA-256 mismatch: {sha} (expected {PATCHED_PACKAGELIST_SHA})"
         ));
     }
     Ok(data)
