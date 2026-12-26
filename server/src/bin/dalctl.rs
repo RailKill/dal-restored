@@ -288,7 +288,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     // OSC 52 clipboard escape (works in Windows Terminal, xterm, kitty, etc.)
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = text.as_bytes();
-    let mut encoded = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
@@ -374,7 +374,7 @@ fn merge_replay_records(records: Vec<ReplayRecord>) -> Vec<ReplayRecord> {
         for (idx, group) in groups.iter().enumerate() {
             if let Some(record) = group.get(indices[idx]) {
                 let ts = log_timestamp_key(&record.line).to_string();
-                if best_ts.as_deref().map_or(true, |best| ts.as_str() < best) {
+                if best_ts.as_deref().is_none_or(|best| ts.as_str() < best) {
                     best_ts = Some(ts);
                     best_group = Some(idx);
                 }
@@ -524,7 +524,7 @@ impl RotatingLog {
         let file = self
             .file
             .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file not open"))?;
+            .ok_or_else(|| io::Error::other("log file not open"))?;
         writeln!(file, "{line}")?;
         file.flush()?;
         self.written = self.written.saturating_add(bytes);
@@ -856,7 +856,7 @@ fn graceful_shutdown_children(endpoints: &EndpointArgs) {
 
 fn run_headless(
     rx: Receiver<UiEvent>,
-    children: &mut Vec<Child>,
+    children: &mut [Child],
     endpoints: &EndpointArgs,
 ) -> io::Result<()> {
     loop {
@@ -963,15 +963,13 @@ fn build_request(server: &str, input: &str) -> Result<(String, Value), String> {
             }
         }
         ("world", "set_rank") => {
-            if parts.len() < 3 {
-                return Err("usage: world set_rank <username> <rank> [character]".into());
+            if parts.len() != 4 {
+                return Err("usage: world set_rank <username> <character> <rank>".into());
             }
             req["username"] = json!(parts[1]);
-            let rank: u64 = parts[2].parse().map_err(|_| "rank must be an integer")?;
+            req["character"] = json!(parts[2]);
+            let rank: u64 = parts[3].parse().map_err(|_| "rank must be an integer")?;
             req["rank"] = json!(rank);
-            if let Some(character) = parts.get(3) {
-                req["character"] = json!(character);
-            }
         }
         ("world", "list_characters")
         | ("world", "create_character")
@@ -1699,7 +1697,7 @@ fn set_help_output(output_lines: &mut VecDeque<String>) {
         "         ban_user          <user> [days]           unban_user        <user>",
         "WORLD    create_character  <user> <name>           delete_character  <user> <name>",
         "         list_characters   <user>                  set_cra           <user> <amount> [char]",
-        "         set_rank          <user> <rank> [char]",
+        "         set_rank          <user> <char> <rank>",
         "GAME     list_rooms                                kick              <user|character>",
         "         broadcast         <message>",
         "MISC     verbose           on|off                  settings",
@@ -1715,9 +1713,9 @@ fn style_help_table_line(line: &str) -> String {
     let columns = [
         (0usize, 9usize, format!("{BOLD}{YELLOW}")),
         (9, 27, format!("{BOLD}{CYAN}")),
-        (27, 51, format!("{WHITE}")),
+        (27, 51, WHITE.to_string()),
         (51, 69, format!("{BOLD}{CYAN}")),
-        (69, chars.len(), format!("{WHITE}")),
+        (69, chars.len(), WHITE.to_string()),
     ];
     let mut out = String::new();
     for (start, end, style) in columns {
@@ -1738,6 +1736,7 @@ fn style_help_table_line(line: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tui(
     stdout: &mut io::Stdout,
     logs: &VecDeque<LogLine>,

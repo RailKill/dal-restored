@@ -485,7 +485,7 @@ fn write_waiting_room_row(r: &mut [u8], number: u16, row: &WaitingRoomRow) {
     r[0x32] = u8::from(row.is_random_team);
 }
 
-/// 1005. The pump (handler case `0x3EE` in `FUN_00444C00`) copies the raw
+/// Opcode-1005 page payload. The pump (handler case `0x3EE` in `FUN_00444C00`) copies the raw
 /// 510-byte block (127 dwords + 1 word, no flag byte) to `ctx+0x980` and
 /// `FUN_00445E00` renders 10 rows x 51 bytes (No. / Mode / Room Name /
 /// Players / Status). `page` is the 0-based page field from request 1005.

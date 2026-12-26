@@ -151,27 +151,6 @@ pub fn line_service(line: &str) -> Option<&'static str> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::line_service;
-
-    #[test]
-    fn extracts_service_tag_from_log_lines() {
-        assert_eq!(
-            line_service("[22:29:49.798] [world] >> pushing channel list (1004) #1"),
-            Some("world")
-        );
-        assert_eq!(
-            line_service("[22:29:49.798]   --> SEND opcode=1004 (0x3EC) len=570"),
-            None
-        );
-        assert_eq!(
-            line_service(r#"[22:29:46.900] [init] world listening on 0.0.0.0:10001"#),
-            Some("world")
-        );
-        assert_eq!(line_service("[login] connection from 127.0.0.1"), Some("login"));
-    }
-}
 
 /// Render `data` as an offset/hex/ASCII dump, one line per 16 bytes.
 ///
@@ -242,5 +221,27 @@ pub fn log_payload_if(opcode: u16, data: &[u8]) {
     }
     for line in hexdump(data).lines() {
         service_log(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_service;
+
+    #[test]
+    fn extracts_service_tag_from_log_lines() {
+        assert_eq!(
+            line_service("[22:29:49.798] [world] >> pushing channel list (1004) #1"),
+            Some("world")
+        );
+        assert_eq!(
+            line_service("[22:29:49.798]   --> SEND opcode=1004 (0x3EC) len=570"),
+            None
+        );
+        assert_eq!(
+            line_service(r#"[22:29:46.900] [init] world listening on 0.0.0.0:10001"#),
+            Some("world")
+        );
+        assert_eq!(line_service("[login] connection from 127.0.0.1"), Some("login"));
     }
 }

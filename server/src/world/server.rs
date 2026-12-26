@@ -286,11 +286,10 @@ fn run_handshake(
                     continue;
                 };
                 let name = payload::extract_character_name(&packet.payload);
-                let char_result: Result<CharacterRecord, u8> = if name.is_empty() {
-                    Err(CHAR_FAIL_NO_NICK)
-                } else if name.chars().count() > 28 {
-                    Err(CHAR_FAIL_NO_NICK)
-                } else {
+                let char_result: Result<CharacterRecord, u8> =
+                    if name.is_empty() || name.chars().count() > 28 {
+                        Err(CHAR_FAIL_NO_NICK)
+                    } else {
                     let existing = match s.state.storage.list_characters(s.account_id) {
                         Ok(list) => list,
                         Err(err) => {
@@ -559,14 +558,21 @@ fn admin_handler(state: Arc<WorldState>) -> AdminHandler {
             }
             "set_rank" => {
                 let username = req.get("username").and_then(Value::as_str).unwrap_or("");
-                let rank = req
+                let character = req
+                    .get("character")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or("character is required")?;
+                let rank_raw = req
                     .get("rank")
                     .and_then(Value::as_u64)
-                    .ok_or("rank is required")? as u8;
-                if rank == 0 {
-                    return Err("rank must be >= 1".into());
+                    .ok_or("rank is required")?;
+                if !(1..=u64::from(crate::domain::MAX_RANK)).contains(&rank_raw) {
+                    return Err(format!("rank must be between 1 and {}", crate::domain::MAX_RANK));
                 }
-                let character = req.get("character").and_then(Value::as_str);
+                let rank = rank_raw as u8;
+                let rank_point = crate::domain::rank_start_point(rank);
                 let Some(account) = state
                     .storage
                     .get_account_by_username(username)
@@ -576,12 +582,18 @@ fn admin_handler(state: Arc<WorldState>) -> AdminHandler {
                 };
                 let updated = state
                     .storage
-                    .set_rank(account.id, character, rank)
+                    .set_rank(account.id, Some(character), rank)
                     .map_err(|e| e.to_string())?;
                 log::log(&format!(
-                    "[world] admin set rank user={username:?} character={character:?} -> {rank} ({updated} row(s))"
+                    "[world] admin set rank user={username:?} character={character:?} -> rank {rank}, rank_point {rank_point} ({updated} row(s))"
                 ));
-                Ok(json!({"updated": updated, "username": username, "rank": rank}))
+                Ok(json!({
+                    "updated": updated,
+                    "username": username,
+                    "character": character,
+                    "rank": rank,
+                    "rank_point": rank_point,
+                }))
             }
             "create_character" => {
                 let username = req.get("username").and_then(Value::as_str).unwrap_or("");

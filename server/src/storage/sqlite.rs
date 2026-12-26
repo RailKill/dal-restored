@@ -409,15 +409,16 @@ impl Storage for SqliteStore {
 
     fn set_rank(&self, account_id: i64, character: Option<&str>, rank: u8) -> StoreResult<u64> {
         let conn = self.lock();
-        let rank = rank.max(1);
+        let rank = rank.clamp(1, crate::domain::MAX_RANK);
+        let rank_point = crate::domain::rank_start_point(rank);
         let n = match character {
             Some(name) => conn.execute(
-                "UPDATE characters SET rank = ?1 WHERE account_id = ?2 AND name = ?3",
-                params![rank, account_id, name],
+                "UPDATE characters SET rank = ?1, rank_point = ?2 WHERE account_id = ?3 AND name = ?4",
+                params![rank, rank_point, account_id, name],
             ),
             None => conn.execute(
-                "UPDATE characters SET rank = ?1 WHERE account_id = ?2",
-                params![rank, account_id],
+                "UPDATE characters SET rank = ?1, rank_point = ?2 WHERE account_id = ?3",
+                params![rank, rank_point, account_id],
             ),
         }
         .map_err(|e| e.to_string())?;
@@ -425,12 +426,13 @@ impl Storage for SqliteStore {
     }
 
     fn update_character(&self, c: &CharacterRecord) -> StoreResult<()> {
+        let (rank, rank_point) = crate::domain::normalize_rank_progress(c.rank, c.rank_point);
         let conn = self.lock();
         conn.execute(
             "UPDATE characters SET rank=?1, rank_point=?2, win=?3, loss=?4, dishonor_time=?5, dishonor_point=?6, cra=?7, cash=?8, guild_name=?9 WHERE id=?10",
             params![
-                c.rank,
-                c.rank_point,
+                rank,
+                rank_point,
                 c.win,
                 c.loss,
                 c.dishonor_time,
@@ -469,11 +471,45 @@ impl Storage for SqliteStore {
         } else {
             c.loss = c.loss.saturating_add(1);
         }
-        c.rank_point = (i64::from(c.rank_point) + rank_points_delta).max(0) as u32;
+        let (rank, rank_point) =
+            crate::domain::apply_rank_points(c.rank, c.rank_point, rank_points_delta);
+        c.rank = rank;
+        c.rank_point = rank_point;
         c.cra = (c.cra as i64 + cra_delta).max(0) as u64;
         conn.execute(
-            "UPDATE characters SET win=?1, loss=?2, rank_point=?3, cra=?4 WHERE id=?5",
-            params![c.win, c.loss, c.rank_point, c.cra, c.id],
+            "UPDATE characters SET rank=?1, rank_point=?2, win=?3, loss=?4, cra=?5 WHERE id=?6",
+            params![c.rank, c.rank_point, c.win, c.loss, c.cra, c.id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(c))
+    }
+
+    fn apply_match_rewards(
+        &self,
+        account_id: i64,
+        character: &str,
+        rank_points_delta: i64,
+        cra_delta: i64,
+    ) -> StoreResult<Option<CharacterRecord>> {
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT {CHAR_COLS} FROM characters WHERE account_id = ?1 AND name = ?2"
+        );
+        let current: Option<CharacterRecord> = conn
+            .query_row(&sql, params![account_id, character], character_from_row)
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(mut c) = current else {
+            return Ok(None);
+        };
+        let (rank, rank_point) =
+            crate::domain::apply_rank_points(c.rank, c.rank_point, rank_points_delta);
+        c.rank = rank;
+        c.rank_point = rank_point;
+        c.cra = (c.cra as i64 + cra_delta).max(0) as u64;
+        conn.execute(
+            "UPDATE characters SET rank=?1, rank_point=?2, cra=?3 WHERE id=?4",
+            params![c.rank, c.rank_point, c.cra, c.id],
         )
         .map_err(|e| e.to_string())?;
         Ok(Some(c))

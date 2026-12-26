@@ -378,15 +378,17 @@ impl Storage for PostgresStore {
 
     fn set_rank(&self, account_id: i64, character: Option<&str>, rank: u8) -> StoreResult<u64> {
         let mut client = self.lock();
-        let rank_i = rank.max(1) as i32;
+        let rank = rank.clamp(1, crate::domain::MAX_RANK);
+        let rank_i = rank as i32;
+        let rank_point_i = i64::from(crate::domain::rank_start_point(rank));
         let n = match character {
             Some(name) => client.execute(
-                "UPDATE characters SET rank = $1 WHERE account_id = $2 AND name = $3",
-                &[&rank_i, &account_id, &name],
+                "UPDATE characters SET rank = $1, rank_point = $2 WHERE account_id = $3 AND name = $4",
+                &[&rank_i, &rank_point_i, &account_id, &name],
             ),
             None => client.execute(
-                "UPDATE characters SET rank = $1 WHERE account_id = $2",
-                &[&rank_i, &account_id],
+                "UPDATE characters SET rank = $1, rank_point = $2 WHERE account_id = $3",
+                &[&rank_i, &rank_point_i, &account_id],
             ),
         }
         .map_err(|e| e.to_string())?;
@@ -394,13 +396,14 @@ impl Storage for PostgresStore {
     }
 
     fn update_character(&self, c: &CharacterRecord) -> StoreResult<()> {
+        let (rank, rank_point) = crate::domain::normalize_rank_progress(c.rank, c.rank_point);
         let mut client = self.lock();
         client
             .execute(
                 "UPDATE characters SET rank=$1, rank_point=$2, win=$3, loss=$4, dishonor_time=$5, dishonor_point=$6, cra=$7, cash=$8, guild_name=$9 WHERE id=$10",
                 &[
-                    &(c.rank as i32),
-                    &(c.rank_point as i64),
+                    &(rank as i32),
+                    &(rank_point as i64),
                     &(c.win as i32),
                     &(c.loss as i32),
                     &(c.dishonor_time as i32),
@@ -431,7 +434,29 @@ impl Storage for PostgresStore {
         } else {
             c.loss = c.loss.saturating_add(1);
         }
-        c.rank_point = (i64::from(c.rank_point) + rank_points_delta).max(0) as u32;
+        let (rank, rank_point) =
+            crate::domain::apply_rank_points(c.rank, c.rank_point, rank_points_delta);
+        c.rank = rank;
+        c.rank_point = rank_point;
+        c.cra = (c.cra as i64 + cra_delta).max(0) as u64;
+        self.update_character(&c)?;
+        Ok(Some(c))
+    }
+
+    fn apply_match_rewards(
+        &self,
+        account_id: i64,
+        character: &str,
+        rank_points_delta: i64,
+        cra_delta: i64,
+    ) -> StoreResult<Option<CharacterRecord>> {
+        let Some(mut c) = self.get_character(account_id, character)? else {
+            return Ok(None);
+        };
+        let (rank, rank_point) =
+            crate::domain::apply_rank_points(c.rank, c.rank_point, rank_points_delta);
+        c.rank = rank;
+        c.rank_point = rank_point;
         c.cra = (c.cra as i64 + cra_delta).max(0) as u64;
         self.update_character(&c)?;
         Ok(Some(c))

@@ -85,7 +85,7 @@ impl RotatingFile {
         let file = self
             .file
             .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file not open"))?;
+            .ok_or_else(|| io::Error::other("log file not open"))?;
         writeln!(file, "{line}")?;
         file.flush()?;
         self.written = self.written.saturating_add(bytes);

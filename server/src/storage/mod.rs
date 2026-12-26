@@ -80,6 +80,13 @@ pub trait Storage: Send + Sync {
         rank_points_delta: i64,
         cra_delta: i64,
     ) -> StoreResult<Option<CharacterRecord>>;
+    fn apply_match_rewards(
+        &self,
+        account_id: i64,
+        character: &str,
+        rank_points_delta: i64,
+        cra_delta: i64,
+    ) -> StoreResult<Option<CharacterRecord>>;
 
     // --- match history ----------------------------------------------------
     fn insert_match(

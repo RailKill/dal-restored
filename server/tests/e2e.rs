@@ -319,10 +319,10 @@ fn e2e_room_number_time_limit_and_random_map_defaults() {
     write_packet(&mut game, OP_MAP_SELECT_REQ, &0u16.to_le_bytes()).unwrap();
     let _ = read_until(&mut game, OP_MAP_SELECT_RES).unwrap();
 
-    // Game start resolves Random Map (0) to a concrete PVP map 1 or 2.
+    // Game start resolves Random Map (0) to a concrete PVP map 1..=4.
     write_packet(&mut game, OP_GAME_START_REQ, &[0u8; 4]).unwrap();
     let start = read_until(&mut game, OP_GAME_START_RES).unwrap();
     assert_eq!(start.payload[0], 1);
     let resolved = u16::from_le_bytes([start.payload[2], start.payload[3]]);
-    assert!(resolved == 1 || resolved == 2, "resolved map_id was {resolved}");
+    assert!((1..=4).contains(&resolved), "resolved map_id was {resolved}");
 }

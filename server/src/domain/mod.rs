@@ -45,7 +45,7 @@ pub struct Session {
 }
 
 /// Character profile shown in the client's nickname/channel/room screens.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterRecord {
     pub id: i64,
     pub account_id: i64,
@@ -89,6 +89,82 @@ pub const DEFAULT_RANK_POINT: u32 = 0;
 pub const DEFAULT_CRA: u64 = 30_000;
 pub const DEFAULT_CASH: u32 = 0;
 
+/// Start War Point (`rank_point`) for 1-based ranks 1..=100, recovered from
+/// the client table at `0x005C85D8` (see GAME.md §1f).
+pub const RANK_START_POINTS: [u32; 100] = [
+    0, 1199, 2387, 4739, 8232, 12842, 18547, 25325, 33154, 42012,
+    51877, 62729, 74547, 87310, 100999, 115593, 131074, 147421, 164617, 182642,
+    201478, 221107, 241512, 262675, 284578, 307205, 330539, 354564, 379263, 404621,
+    430622, 457251, 484492, 512331, 540753, 569743, 599287, 629372, 659983, 691107,
+    722731, 754841, 787425, 820470, 853963, 887892, 922246, 957012, 992178, 1027733,
+    1063666, 1099966, 1136622, 1173623, 1210958, 1248617, 1286590, 1324867, 1363438, 1402293,
+    1441422, 1480817, 1520468, 1560366, 1600502, 1640867, 1681453, 1722251, 1763253, 1804451,
+    1845837, 1887403, 1929141, 1971044, 2013104, 2055314, 2097666, 2140154, 2182770, 2225508,
+    2268361, 2311323, 2354387, 2397546, 2440795, 2484127, 2527537, 2571018, 2614565, 2658172,
+    2701833, 2745544, 2789298, 2833091, 2876917, 2920771, 2964649, 3008545, 3052455, 3096374,
+];
+pub const MAX_RANK: u8 = 100;
+
+/// Start War Point for a 1-based rank (clamped to 1..=100).
+pub fn rank_start_point(rank: u8) -> u32 {
+    let clamped = rank.clamp(1, MAX_RANK);
+    RANK_START_POINTS[(clamped - 1) as usize]
+}
+
+/// Enforce the rank/War Point invariants: points never sit below the
+/// current rank's start threshold, and crossing a next-rank threshold
+/// promotes the rank (possibly multiple ranks at once, capped at 100).
+/// Ranks never decrease here.
+pub fn normalize_rank_progress(rank: u8, rank_point: u32) -> (u8, u32) {
+    let mut rank = rank.clamp(1, MAX_RANK);
+    let point = rank_point.max(rank_start_point(rank));
+    while rank < MAX_RANK && point >= rank_start_point(rank + 1) {
+        rank += 1;
+    }
+    (rank, point)
+}
+
+/// Add a signed War Point delta to a character, clamping the result at the
+/// current rank's start threshold (so points cannot drop below the player's
+/// current rank) and promoting through any crossed rank thresholds.
+pub fn apply_rank_points(rank: u8, rank_point: u32, delta: i64) -> (u8, u32) {
+    let rank = rank.clamp(1, MAX_RANK);
+    let floor = i64::from(rank_start_point(rank));
+    let current = i64::from(rank_point).max(floor);
+    let updated = (current + delta).clamp(floor, i64::from(u32::MAX)) as u32;
+    normalize_rank_progress(rank, updated)
+}
+
+
 pub fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_start_points_match_threshold_table() {
+        assert_eq!(RANK_START_POINTS.len(), 100);
+        assert!(RANK_START_POINTS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(rank_start_point(1), 0);
+        assert_eq!(rank_start_point(2), 1199);
+        assert_eq!(rank_start_point(10), 42012);
+        assert_eq!(rank_start_point(100), 3_096_374);
+        assert_eq!(rank_start_point(0), 0);
+        assert_eq!(rank_start_point(101), 3_096_374);
+    }
+
+    #[test]
+    fn rank_points_promote_and_floor_at_current_rank() {
+        assert_eq!(apply_rank_points(1, 0, 1198), (1, 1198));
+        assert_eq!(apply_rank_points(1, 0, 1199), (2, 1199));
+        assert_eq!(apply_rank_points(1, 0, 2500), (3, 2500));
+        // Negative delta cannot drop below the current rank's floor.
+        assert_eq!(apply_rank_points(2, 1500, -1000), (2, 1199));
+        // A malformed point below the floor is clamped up.
+        assert_eq!(normalize_rank_progress(3, 10), (3, 2387));
+        assert_eq!(apply_rank_points(100, 3_096_374, 10_000), (100, 3_106_374));
+    }
 }

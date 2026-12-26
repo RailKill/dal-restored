@@ -64,6 +64,26 @@ const CHAT_SPAM_WINDOW: Duration = Duration::from_secs(5);
 const CHAT_SPAM_STRIKES: u8 = 3;
 const CHAT_MUTE_DURATION: Duration = Duration::from_secs(60);
 const CHAT_MAX_MESSAGE_BYTES: usize = 200;
+/// Match-result War Point award: fixed participation base plus the local
+/// match-score dword at 1013 payload `+0x14` (clamped to the client's 6000
+/// score cap). PVP/PVM only; tutorial (mode 2) awards none.
+const MATCH_BASE_WAR_POINTS: i64 = 100;
+const MATCH_MAX_SCORE_BONUS: i64 = 6000;
+
+fn match_war_point_reward(payload: &[u8]) -> i64 {
+    let score = if payload.len() >= 0x18 {
+        u32::from_le_bytes([
+            payload[0x14],
+            payload[0x15],
+            payload[0x16],
+            payload[0x17],
+        ])
+        .min(MATCH_MAX_SCORE_BONUS as u32) as i64
+    } else {
+        0
+    };
+    MATCH_BASE_WAR_POINTS + score
+}
 /// Fallback timeout for a pending result when a player leaves during a match.
 const RESULT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Pending draw request lifetime (client countdown is 30 s; leave a small
@@ -278,8 +298,8 @@ impl Room {
 
     fn valid_map_for_mode(mode: u8, map_id: u16) -> bool {
         match mode {
-            0 => matches!(map_id, 0 | 1 | 2 | 3 | 4),
-            1 => matches!(map_id, 5 | 6 | 7),
+            0 => matches!(map_id, 0..=4),
+            1 => matches!(map_id, 5..=7),
             2 => map_id == 1000,
             _ => false,
         }
@@ -615,7 +635,7 @@ fn resolve_random_map(mode: u8) -> u16 {
 /// Per-map `(max_players, camp)`.
 fn map_rules(map_id: u16) -> (u8, u8) {
     match map_id {
-        1 | 2 | 3 | 4 => (12, 2),
+        1..=4 => (12, 2),
         5 => (12, 0),
         6 => (12, 1),
         7 => (6, 1),
@@ -646,8 +666,13 @@ struct RoomListView {
 
 struct ClientEntry {
     stream: Arc<Mutex<TcpStream>>,
+    account_id: i64,
     username: String,
     character_name: String,
+    /// Current persisted character profile selected on 2005. Kept in sync
+    /// with storage by `sync_live_characters` so admin changes (rank, CRA,
+    /// etc.) reach already-connected game sessions and rooms without relogin.
+    character: Option<CharacterRecord>,
     token: [u8; 16],
     /// Set when a new match starts so the session thread clears its per-game
     /// latches before processing its next packet (needed for non-host and
@@ -1518,7 +1543,98 @@ fn force_finish_room(state: &Arc<ServerState>, room_index: u16, waiting_message:
     });
 }
 
+/// Reload connected game characters from storage and propagate external admin
+/// edits (dalctl `world set_rank` / `set_cra`) into live sessions, room
+/// rosters, and the client's player-info block. Returns how many characters
+/// changed.
+fn sync_live_characters(state: &ServerState) -> usize {
+    let cached: Vec<(u64, i64, String, CharacterRecord)> = {
+        let clients = state.clients.lock().unwrap();
+        clients
+            .iter()
+            .filter_map(|(&client_id, entry)| {
+                let character = entry.character.clone()?;
+                Some((
+                    client_id,
+                    entry.account_id,
+                    character.name.clone(),
+                    character,
+                ))
+            })
+            .collect()
+    };
+    let mut changed = 0usize;
+    for (client_id, account_id, name, old) in cached {
+        let Ok(Some(fresh)) = state.storage.get_character(account_id, &name) else {
+            continue;
+        };
+        if fresh == old {
+            continue;
+        }
+        let stream = {
+            let mut clients = state.clients.lock().unwrap();
+            let Some(entry) = clients.get_mut(&client_id) else {
+                continue;
+            };
+            entry.character = Some(fresh.clone());
+            entry.character_name = fresh.name.clone();
+            Arc::clone(&entry.stream)
+        };
+        let mut waiting_rooms = Vec::new();
+        {
+            let mut rooms = state.rooms.lock().unwrap();
+            for (index, room) in rooms.rooms.iter_mut().enumerate() {
+                let Some(room) = room.as_mut() else {
+                    continue;
+                };
+                let mut touched = false;
+                for slot in room.slots.iter_mut().flatten() {
+                    if slot.client_id == client_id {
+                        slot.character = fresh.clone();
+                        touched = true;
+                    }
+                }
+                for slot in room.match_slots.iter_mut().flatten() {
+                    if slot.client_id == client_id {
+                        slot.character = fresh.clone();
+                        touched = true;
+                    }
+                }
+                if touched && room.status == 1 {
+                    waiting_rooms.push(index as u16);
+                }
+            }
+        }
+        let wire = fresh.to_wire();
+        let _ = send_shared(
+            &stream,
+            OP_PLAYER_INFO,
+            &payload::player_info(&wire.guild_name, &wire),
+        );
+        for room_index in waiting_rooms {
+            broadcast_room(state, room_index, None);
+        }
+        log::log(&format!(
+            "[game] >> synced character profile user={:?} character={:?} rank={} rank_point={} cra={}",
+            state
+                .clients
+                .lock()
+                .unwrap()
+                .get(&client_id)
+                .map(|entry| entry.username.as_str())
+                .unwrap_or(""),
+            fresh.name,
+            fresh.rank,
+            fresh.rank_point,
+            fresh.cra
+        ));
+        changed += 1;
+    }
+    changed
+}
+
 fn tick_room_deadlines(state: &Arc<ServerState>) {
+    sync_live_characters(state);
     let now = Instant::now();
     let mut warnings: Vec<(u16, String)> = Vec::new();
     let mut expired: Vec<(u16, &'static str)> = Vec::new();
@@ -1641,7 +1757,6 @@ struct GameSession {
     client_id: u64,
     account_id: i64,
     username: String,
-    character: Option<CharacterRecord>,
     room_index: Option<u16>,
     entered: bool,
     gameplay_ready_sent: bool,
@@ -1654,9 +1769,18 @@ impl GameSession {
         send_shared(&self.write_stream, opcode, body)
     }
 
+    fn character(&self) -> Option<CharacterRecord> {
+        self.state
+            .clients
+            .lock()
+            .unwrap()
+            .get(&self.client_id)
+            .and_then(|entry| entry.character.clone())
+    }
+
     fn selected_character(&self) -> CharacterRecord {
-        if let Some(c) = &self.character {
-            return c.clone();
+        if let Some(c) = self.character() {
+            return c;
         }
         guest_character(&self.state.common, &self.username)
     }
@@ -1700,14 +1824,14 @@ impl GameSession {
 fn result_cra_table(room: &Room) -> [u32; payload::ROSTER_SLOTS] {
     let source_match = room.using_match_roster();
     let mut table = [0u32; payload::ROSTER_SLOTS];
-    for index in 0..payload::ROSTER_SLOTS {
+    for (index, entry) in table.iter_mut().enumerate() {
         let member = if source_match {
             room.match_slots[index].as_ref()
         } else {
             room.slots[index].as_ref()
         };
         if let Some(member) = member {
-            table[index] = member.character.cra.min(u32::MAX as u64) as u32;
+            *entry = member.character.cra.min(u32::MAX as u64) as u32;
         }
     }
     table
@@ -1836,8 +1960,10 @@ fn run_session(
         client_id,
         ClientEntry {
             stream: Arc::clone(write_stream),
+            account_id,
             username: username.clone(),
             character_name: String::new(),
+            character: None,
             token,
             reset_game_state: false,
             room_list_view: None,
@@ -1855,7 +1981,6 @@ fn run_session(
         client_id,
         account_id,
         username,
-        character: None,
         room_index: None,
         entered: false,
         gameplay_ready_sent: false,
@@ -1874,7 +1999,7 @@ fn run_session(
         run_lobby(&mut stream, &mut session)
     })();
 
-    let had_character = session.character.is_some();
+    let had_character = session.character().is_some();
     session.leave_current_room();
     state.clients.lock().unwrap().remove(&client_id);
     state.active_sessions.lock().unwrap().remove(&token_hash);
@@ -1926,7 +2051,6 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let requested_name = payload::ansi_field(&packet.payload, 0x33, 28);
                 let character = select_character(session, &requested_name);
                 let wire = character.to_wire();
-                session.character = Some(character.clone());
                 if let Some(entry) = session
                     .state
                     .clients
@@ -1935,6 +2059,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     .get_mut(&session.client_id)
                 {
                     entry.character_name = character.name.clone();
+                    entry.character = Some(character.clone());
                 }
                 log::log(&format!(
                     "[game] >> lobby join user={:?} character={:?}",
@@ -1989,7 +2114,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     send_shared(&session.write_stream, OP_ROOM_CREATE_RES, &[0, 2, 0, 0])?;
                     continue;
                 }
-                if let Some(character) = session.character.clone() {
+                if let Some(character) = session.character() {
                     session.leave_current_room();
                     let room = Room::new(info);
                     let Some(room_index) = session.state.rooms.lock().unwrap().insert(room) else {
@@ -2034,7 +2159,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                     *packet.payload.get(1).unwrap_or(&0),
                 ]);
                 let supplied_password = payload::ansi_field(&packet.payload, 0x02, 12);
-                let Some(character) = session.character.clone() else {
+                let Some(character) = session.character() else {
                     session.send(OP_ROOM_JOIN_RES, &[0, 17, 0, 0])?;
                     continue;
                 };
@@ -2115,7 +2240,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 let requested_rank_restricted = requested_rank_word != 0;
                 let requested_mode = payload_byte(14);
                 let requested_random_team = payload_byte(15) != 0;
-                let Some(character) = session.character.clone() else {
+                let Some(character) = session.character() else {
                     session.send(OP_QUICK_JOIN_RES, &[0, 17, 0, 0])?;
                     continue;
                 };
@@ -2974,7 +3099,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
             }
             OP_RESULT_SUBMIT => {
                 let character = session.selected_character();
-                let (mode, map_id, slot_cra, all_submitted) = {
+                let (mode, map_id, slot_cra, all_submitted, first_submission) = {
                     let mut rooms = session.state.rooms.lock().unwrap();
                     if let Some(index) = session.room_index {
                         if let Some(room) = rooms.get_mut(index) {
@@ -2982,6 +3107,7 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                                 && room.slot_of(session.client_id).is_some()
                             {
                                 let slot = room.slot_of(session.client_id).unwrap();
+                                let first_submission = !room.result_submitted[slot];
                                 room.result_submitted[slot] = true;
                                 let occupied = room.occupied_slots();
                                 let all_submitted = !occupied.is_empty()
@@ -2993,31 +3119,88 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                                     room.info.map_id,
                                     result_cra_table(room),
                                     all_submitted,
+                                    first_submission,
                                 )
                             } else {
-                                (0, 0, [0u32; payload::ROSTER_SLOTS], false)
+                                (0, 0, [0u32; payload::ROSTER_SLOTS], false, false)
                             }
                         } else {
-                            (0, 0, [0u32; payload::ROSTER_SLOTS], false)
+                            (0, 0, [0u32; payload::ROSTER_SLOTS], false, false)
                         }
                     } else {
-                        (0, 0, [0u32; payload::ROSTER_SLOTS], false)
+                        (0, 0, [0u32; payload::ROSTER_SLOTS], false, false)
                     }
                 };
-                let _ = session.state.storage.insert_match(
-                    session.account_id,
-                    &character.name,
-                    mode,
-                    map_id,
-                    &packet.payload,
-                );
-                log::log(&format!(
-                    "[game] >> result submission stored for character {:?}",
-                    character.name
-                ));
+                let mut updated_character = character.clone();
+                if first_submission {
+                    let _ = session.state.storage.insert_match(
+                        session.account_id,
+                        &character.name,
+                        mode,
+                        map_id,
+                        &packet.payload,
+                    );
+                    if matches!(mode, 0 | 1) {
+                        let rank_points_delta = match_war_point_reward(&packet.payload);
+                        match session.state.storage.apply_match_rewards(
+                            session.account_id,
+                            &character.name,
+                            rank_points_delta,
+                            0,
+                        ) {
+                            Ok(Some(updated)) => {
+                                log::log(&format!(
+                                    "[game] >> match reward character={:?} mode={} delta=+{} rank {}->{} rank_point {}->{}",
+                                    updated.name,
+                                    mode,
+                                    rank_points_delta,
+                                    character.rank,
+                                    updated.rank,
+                                    character.rank_point,
+                                    updated.rank_point
+                                ));
+                                updated_character = updated.clone();
+                                if let Some(entry) = session
+                                    .state
+                                    .clients
+                                    .lock()
+                                    .unwrap()
+                                    .get_mut(&session.client_id)
+                                {
+                                    entry.character_name = updated.name.clone();
+                                    entry.character = Some(updated.clone());
+                                }
+                                if let Some(room_index) = session.room_index {
+                                    let mut rooms = session.state.rooms.lock().unwrap();
+                                    if let Some(room) = rooms.get_mut(room_index) {
+                                        for slot in room.slots.iter_mut().flatten() {
+                                            if slot.client_id == session.client_id {
+                                                slot.character = updated.clone();
+                                            }
+                                        }
+                                        for slot in room.match_slots.iter_mut().flatten() {
+                                            if slot.client_id == session.client_id {
+                                                slot.character = updated.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => log::log(&format!(
+                                "[game] !! match reward failed character={:?}: {err}",
+                                character.name
+                            )),
+                        }
+                    }
+                    log::log(&format!(
+                        "[game] >> result submission stored for character {:?}",
+                        character.name
+                    ));
+                }
                 if !session.result_reply_sent {
                     session.result_reply_sent = true;
-                    let wire = character.to_wire();
+                    let wire = updated_character.to_wire();
                     let result_payload =
                         payload::result_data(&wire.guild_name, &wire, 0, 1, &slot_cra);
                     let stream = Arc::clone(&session.write_stream);
@@ -3047,8 +3230,6 @@ fn run_lobby(stream: &mut TcpStream, session: &mut GameSession) -> io::Result<()
                 }
             }
             OP_STAGE_SYNC => {
-                if session.room_index.is_none() {
-                }
                 handle_stage_sync(session, &packet.payload)?;
             }
             OP_GAME_ENTER_ACK => {
@@ -3852,6 +4033,10 @@ fn admin_handler(state: Arc<ServerState>) -> AdminHandler {
                 ));
                 Ok(json!({"sent": sent}))
             }
+            "sync_characters" => {
+                let updated = sync_live_characters(&state);
+                Ok(json!({"updated": updated}))
+            }
             other => Err(format!("unknown game admin command: {other}")),
         }
     })
@@ -4030,6 +4215,19 @@ mod tests {
         assert_eq!(&build_chat_line(CHAT_LINE_WHISPER_IN, "Alice", b"hi")[..2], &[1, 0]);
         assert_eq!(&build_chat_line(CHAT_LINE_WHISPER_ECHO, "Bob", b"hi")[..2], &[1, b'e']);
         assert_eq!(&build_chat_line(CHAT_LINE_WHISPER_OFFLINE, "Bob", b"")[..2], &[0, b'&']);
+    }
+
+    #[test]
+    fn match_war_point_reward_has_base_and_score_bonus() {
+        assert_eq!(match_war_point_reward(&[]), MATCH_BASE_WAR_POINTS);
+        let mut payload = vec![0u8; 30];
+        payload[0x14..0x18].copy_from_slice(&250u32.to_le_bytes());
+        assert_eq!(match_war_point_reward(&payload), MATCH_BASE_WAR_POINTS + 250);
+        payload[0x14..0x18].copy_from_slice(&99_999u32.to_le_bytes());
+        assert_eq!(
+            match_war_point_reward(&payload),
+            MATCH_BASE_WAR_POINTS + MATCH_MAX_SCORE_BONUS
+        );
     }
 
     #[test]
@@ -4325,7 +4523,7 @@ mod tests {
         assert!(!Room::valid_map_for_mode(0, 8));
         assert!(!Room::valid_map_for_mode(1, 3));
         for _ in 0..64 {
-            assert!(matches!(resolve_random_map(0), 1 | 2 | 3 | 4));
+            assert!(matches!(resolve_random_map(0), 1..=4));
         }
         assert_eq!(default_map_for_mode(0, 4), 4);
         assert_eq!(default_map_for_mode(0, 5), 0);

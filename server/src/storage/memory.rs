@@ -268,10 +268,13 @@ impl Storage for MemoryStore {
 
     fn set_rank(&self, account_id: i64, character: Option<&str>, rank: u8) -> StoreResult<u64> {
         let mut data = self.lock();
+        let rank = rank.clamp(1, crate::domain::MAX_RANK);
+        let rank_point = crate::domain::rank_start_point(rank);
         let mut updated = 0;
         for c in data.characters.values_mut() {
             if c.account_id == account_id && character.map(|n| n == c.name).unwrap_or(true) {
-                c.rank = rank.max(1);
+                c.rank = rank;
+                c.rank_point = rank_point;
                 updated += 1;
             }
         }
@@ -279,9 +282,14 @@ impl Storage for MemoryStore {
     }
 
     fn update_character(&self, character: &CharacterRecord) -> StoreResult<()> {
+        let (rank, rank_point) =
+            crate::domain::normalize_rank_progress(character.rank, character.rank_point);
         let mut data = self.lock();
         if let Some(existing) = data.characters.get_mut(&character.id) {
-            *existing = character.clone();
+            let mut updated = character.clone();
+            updated.rank = rank;
+            updated.rank_point = rank_point;
+            *existing = updated;
         }
         Ok(())
     }
@@ -309,7 +317,35 @@ impl Storage for MemoryStore {
         } else {
             c.loss = c.loss.saturating_add(1);
         }
-        c.rank_point = (i64::from(c.rank_point) + rank_points_delta).max(0) as u32;
+        let (rank, rank_point) =
+            crate::domain::apply_rank_points(c.rank, c.rank_point, rank_points_delta);
+        c.rank = rank;
+        c.rank_point = rank_point;
+        c.cra = (c.cra as i64 + cra_delta).max(0) as u64;
+        Ok(Some(c.clone()))
+    }
+
+    fn apply_match_rewards(
+        &self,
+        account_id: i64,
+        character: &str,
+        rank_points_delta: i64,
+        cra_delta: i64,
+    ) -> StoreResult<Option<CharacterRecord>> {
+        let mut data = self.lock();
+        let Some(id) = data.characters_by_name.get(character).copied() else {
+            return Ok(None);
+        };
+        let Some(c) = data.characters.get_mut(&id) else {
+            return Ok(None);
+        };
+        if c.account_id != account_id {
+            return Ok(None);
+        }
+        let (rank, rank_point) =
+            crate::domain::apply_rank_points(c.rank, c.rank_point, rank_points_delta);
+        c.rank = rank;
+        c.rank_point = rank_point;
         c.cra = (c.cra as i64 + cra_delta).max(0) as u64;
         Ok(Some(c.clone()))
     }
@@ -323,5 +359,55 @@ impl Storage for MemoryStore {
         _raw_payload: &[u8],
     ) -> StoreResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_rank_updates_rank_point_to_rank_start() {
+        let store = MemoryStore::new();
+        let account = store.create_account("alice", "hash").unwrap();
+        let ch = store.create_character(account.id, "AliceMain").unwrap();
+        assert_eq!((ch.rank, ch.rank_point), (1, 0));
+
+        let n = store.set_rank(account.id, Some("AliceMain"), 2).unwrap();
+        assert_eq!(n, 1);
+        let ch = store.get_character(account.id, "AliceMain").unwrap().unwrap();
+        assert_eq!((ch.rank, ch.rank_point), (2, 1199));
+
+        let n = store.set_rank(account.id, Some("AliceMain"), 100).unwrap();
+        assert_eq!(n, 1);
+        let ch = store.get_character(account.id, "AliceMain").unwrap().unwrap();
+        assert_eq!((ch.rank, ch.rank_point), (100, 3_096_374));
+    }
+
+    #[test]
+    fn record_match_accumulates_rank_points_promotes_and_floors() {
+        let store = MemoryStore::new();
+        let account = store.create_account("alice", "hash").unwrap();
+        store.create_character(account.id, "AliceMain").unwrap();
+
+        let ch = store
+            .record_match(account.id, "AliceMain", true, 1199, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch.rank, ch.rank_point, ch.win, ch.loss), (2, 1199, 1, 0));
+
+        // Negative delta cannot reduce points below the current rank's start.
+        let ch = store
+            .record_match(account.id, "AliceMain", false, -5000, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch.rank, ch.rank_point, ch.win, ch.loss), (2, 1199, 1, 1));
+
+        // Crossing the next threshold promotes again.
+        let ch = store
+            .apply_match_rewards(account.id, "AliceMain", 1188, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((ch.rank, ch.rank_point), (3, 2387));
     }
 }
