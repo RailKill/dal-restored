@@ -1,7 +1,7 @@
 # DAL.run — Reverse Engineering Notes
 
 * **Binary:** `DAL.run` (32-bit PE, image base `0x00400000`, ~1.9 MB)
-* **Current `DAL.run` (MD5 `e75efbde2a05aa45e83fda0168ee95b7`, SHA-256 `c6819c4b36eea6f2661d0c1833644b4a5074f7c7aa83a08622243e62d5a36d5b`):** XTrap init bypass + two `TerminateProcess` NOPs in XTrap threads + hero card-requirement bypass (see §1c) + New Room, Quick Join and Modify Room mode buttons enabled (see §1d/§1e) + 1003/2009 session-token handoff patch (see §1g) + configurable ports read from `DUEL.INI` (see §1h) + result-screen NULL-block render guard and departed-player result-row guard (see §1i). Pristine binary is tracked at `tools/pristine/DAL.run` (SHA-256 `d8b554b8673d996b4a1b7fd4d408233f1f51846b62df47ee36929754387581b0`); all active patches are applied reproducibly by `xtask/src/patch.rs` (`cargo xtask patch`).
+* **Current `DAL.run` (MD5 `06581871152cdb2a087e3d305b6ed6d8`, SHA-256 `0d8ca1fa2b97a25591d3215b507630c0c81892239ca22a29594980c657166642`):** XTrap init bypass + two `TerminateProcess` NOPs in XTrap threads + hero card-requirement bypass (see §1c) + New Room, Quick Join and Modify Room mode buttons enabled (see §1d/§1e) + 1003/2009 session-token handoff patch (see §1g) + configurable ports read from `DUEL.INI` (see §1h) + result-screen NULL-block render guard and departed-player result-row guard (see §1i) + gameplay camera smooth-pan respawn overshoot fix (see §1j). Pristine binary is tracked at `tools/pristine/DAL.run` (SHA-256 `d8b554b8673d996b4a1b7fd4d408233f1f51846b62df47ee36929754387581b0`); all active patches are applied reproducibly by `xtask/src/patch.rs` (`cargo xtask patch`).
 * **Current `PACK\DATA_PACK.DRP` (MD5 `f02a3aad46f1d160ae2ce4a1ff5cd913`, SHA-256 `cee6155fe621cbfdb2e6e69cb771a0b37a2d1e76d6ecc9644961e7dfd228de90`):** 12 hidden hero unit-record flags patched — bit 30 cleared and bit 31 set (default-owned) — see §1c; trailing MD5 checksum updated.
 * **Current `PACK\INNERSHRINE_MAPINFO.DRP` (SHA-256 `50b27739a09d2901f50f4c1a2f6d3fa9a406575b20e4d127813b004cea16e947`):** map block at `+0x68100` display-name string patched `"InnerShrine"` -> `"Inner Shrine"` (length `0x0c` -> `0x0d`, +1 byte) and block trailing MD5 recomputed; matching `PACKAGELIST.DRL` record 6362 length bumped `0x1f45c8` -> `0x1f45c9` (PACKAGELIST SHA-256 `24c2deceb405e80edf2e10fee3421ff8114f485b8073436830e07fecbd4ed4fc`); pristine copies in `tools/pristine/INNERSHRINE_MAPINFO.DRP` and `tools/pristine/PACKAGELIST.DRL`.
 * **Current `PACK\STRING.DRP` (SHA-256 `0bb2c3f1f8aa74d4e3ecc3c6fd364829bc79f12036c77ec130b5fbc3c9f64b00`):** map load block patched to `LOAD_MAPCOUNT = 4` exposing InnerShrine (key 3) and Neo_Frontier (key 4) (see Map Config); pristine copy in `tools/pristine/STRING.DRP`, applied by the `xtask` patch pipeline.
@@ -334,6 +334,20 @@ The nickname screen's delete flow was previously undocumented. Verified from `FU
   * `0x0045155A` (file offset `0x5095A`): `75 2A` (`jne 0x451586`) → `90 90`.
   * `0x00451753` (file offset `0x50B53`): `0F 85 5D 02 00 00` (`jne 0x4519B6`) → six NOPs.
   * `0x004519C7` (file offset `0x50DC7`): `0F 85 DE 00 00 00` (`jne 0x451AAB`) → six NOPs.
+
+---
+
+## 1j. Gameplay Camera Smooth Pan / Respawn Overshoot Fix
+
+* **Camera object:** extended camera object allocated in `FUN_00407520` (vtable `0x005A0D5C`, 0x250 bytes) and referenced by gameplay screen `screen+0x914`; base camera is `FUN_004b64c0` (`vtable 0x005A0DF4`, eye `+0x4`, target `+0x10`, up `+0x1c`, offset direction `+0x28..+0x30`, distance `+0x48`). Smooth pan state is `camera+0x22c` (active), destination `+0x230..+0x238`, normalized pan direction `+0x23c..+0x244`.
+* **Respawn pan trigger:** local-hero respawn timer `entity+0x318` (set by kill handler `FUN_0045bc80`, counted down by `FUN_004a2720`) emits event type 3; handler `FUN_0045b5f0` starts a smooth pan with `camera_vtable+0x10(entity+0x2c, 0)`. Spacebar recenter `FUN_00457030` calls the same method with arg `1` (instant target + clear `camera+0x22c`).
+* **Overshoot cause:** pan start (`FUN_004b6290` arg 0) overwrote destination Y with the current target Y and normalized an X/Z-only delta, while pan update (`FUN_004b6390`) tested 3D distance including Y. The gameplay tick (`FUN_00455130`, `0x456081..0x4560f0`) continuously re-clamps camera target Y to terrain along the view ray during the pan; that changing Y stayed in the arrival distance but was not moved by the pan direction, so the X/Z position passed the destination and kept going indefinitely.
+* **Applied patch (reproducible in `xtask/src/patch.rs`):**
+  * VA `0x004b6330` (file offset `0xB5730`): NOP 9 bytes (`8b 51 14 89 91 34 02 00 00`, `mov edx,[ecx+0x14]; mov [ecx+0x234],edx`) so the pan destination keeps the entity's Y.
+  * VA `0x004b6346` (file offset `0xB5746`): `fld [eax+4]; fsub [ecx+0x14]` → `fldz` + 4 NOPs, zeroing the Y component used for the pan direction normalization.
+  * VA `0x004b63ad` (file offset `0xB57AD`): `fld [ecx+0x234]; fsub [edx+4]` → `fldz` + 7 NOPs, so arrival distance uses only X/Z. On arrival the pan still snaps the full destination vector including the hero's Y and clears `camera+0x22c`.
+  * VA `0x00456081` (file offset `0x55481`): `mov eax,[ebp+0x914]; mov ecx,[eax+0x44]` → `jmp 0x5EF380` + 4 NOPs. Cave stub `0x005EF380` (file offset `0x1DD780`, `.cave+0x380`) checks `camera+0x22c`; if pan-active it jumps to `0x45613f` to skip the tick terrain clamp, otherwise replays `mov ecx,[eax+0x44]` and resumes at `0x45608a`. This prevents practice-mode terrain projection from dragging the camera target off the pan destination while the pan is active.
+  * **Runtime status:** first smooth-pan fix runtime-confirmed in networked PVP; practice-mode clamp-skip addition byte/disassembly-verified only, pending Windows test.
 
 ---
 

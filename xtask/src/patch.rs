@@ -12,7 +12,7 @@ pub const PRISTINE_DAL_PATCH_SHA: &str =
     "5a4513a12f26622977af89094a264969adfc0d36208a0a9e5376a879e6db8937";
 
 pub const PATCHED_DAL_RUN_SHA: &str =
-    "c6819c4b36eea6f2661d0c1833644b4a5074f7c7aa83a08622243e62d5a36d5b";
+    "0d8ca1fa2b97a25591d3215b507630c0c81892239ca22a29594980c657166642";
 pub const PATCHED_DAL_PATCH_SHA: &str =
     "36eb50a609b654c67b47554581096cf40518321944e7d0775dbf685590dd1dd8";
 
@@ -131,6 +131,19 @@ const RESULT_RENDER_NULL_GUARD: &[u8] = &[
     0xff,
 ];
 
+/// Cave stub at VA 0x5ef380 (file offset 0x1dd780). The gameplay tick's
+/// terrain-height clamp (`FUN_00488ca0` + `FUN_0040f1f0`) runs after the
+/// camera update and rewrites the camera target along the view ray. During a
+/// smooth camera pan (`camera+0x22c != 0`) that projection can keep moving
+/// the target away from the pan destination, so skip the clamp until the pan
+/// finishes. Replays the overwritten `mov eax,[ebp+0x914];
+/// mov ecx,[eax+0x44]`, jumps to 0x45613f when panning, otherwise resumes at
+/// 0x45608a.
+const CAMERA_PAN_SKIP_TERRAIN_CLAMP: &[u8] = &[
+    0x8b, 0x85, 0x14, 0x09, 0x00, 0x00, 0x83, 0xb8, 0x2c, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x85,
+    0xac, 0x6d, 0xe6, 0xff, 0x8b, 0x48, 0x44, 0xe9, 0xef, 0x6c, 0xe6, 0xff,
+];
+
 /// Cave stub at VA 0x5ef300 (file offset 0x1dd700). `FUN_004667C0` rebuilds
 /// the room-page map and time-limit dropdowns on every `1007`; clear both
 /// item lists before repopulating. The map branch also resets its parallel
@@ -229,6 +242,45 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
         "DAL.run:result_left_cra_pvm",
     )?;
 
+    // Camera smooth pan (`FUN_004b6290` start / `FUN_004b6390` update):
+    // keep the destination's Y instead of replacing it with the current
+    // target Y, and use only the horizontal (X/Z) delta for both the pan
+    // direction and arrival test. The gameplay tick continuously re-clamps
+    // the camera target Y to terrain while panning; including that changing
+    // Y in the 3D arrival distance left its component unconverged (the pan
+    // direction has no Y), so the camera moved past the target forever.
+    apply(
+        data,
+        0xb5730,
+        &[0x8b, 0x51, 0x14, 0x89, 0x91, 0x34, 0x02, 0x00, 0x00],
+        &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        "DAL.run:camera_pan_keep_dest_y",
+    )?;
+    apply(
+        data,
+        0xb5746,
+        &[0xd9, 0x40, 0x04, 0xd8, 0x61, 0x14],
+        &[0xd9, 0xee, 0x90, 0x90, 0x90, 0x90],
+        "DAL.run:camera_pan_start_xz_dir",
+    )?;
+    apply(
+        data,
+        0xb57ad,
+        &[0xd9, 0x81, 0x34, 0x02, 0x00, 0x00, 0xd8, 0x62, 0x04],
+        &[0xd9, 0xee, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+        "DAL.run:camera_pan_update_xz_distance",
+    )?;
+    // The tick's terrain raycast re-clamps the camera target after the pan
+    // update; skip it while camera+0x22c pan-active is set so the pan cannot
+    // be pushed off its destination (notably in practice mode).
+    apply(
+        data,
+        0x55481,
+        &[0x8b, 0x85, 0x14, 0x09, 0x00, 0x00, 0x8b, 0x48, 0x44],
+        &[0xe9, 0xfa, 0x92, 0x19, 0x00, 0x90, 0x90, 0x90, 0x90],
+        "DAL.run:camera_pan_skip_terrain_clamp_site",
+    )?;
+
     // Add a read/write/execute `.cave` section at VA 0x5ef000 (RVA 0x1ef000)
     // containing the port parser, the three stubs and their strings/globals.
     if u16::from_le_bytes([data[0x14e], data[0x14f]]) != 4 {
@@ -279,6 +331,12 @@ fn patch_dal_run(data: &mut Vec<u8>) -> Result<(), String> {
         return Err("DAL.run: room dropdown clear stub exceeds .cave raw size".into());
     }
     raw[clear_stub_off..clear_stub_end].copy_from_slice(ROOM_MAP_AND_TIME_LIST_CLEAR);
+    let pan_clamp_off = 0x380;
+    let pan_clamp_end = pan_clamp_off + CAMERA_PAN_SKIP_TERRAIN_CLAMP.len();
+    if pan_clamp_end > raw.len() {
+        return Err("DAL.run: camera pan clamp-skip stub exceeds .cave raw size".into());
+    }
+    raw[pan_clamp_off..pan_clamp_end].copy_from_slice(CAMERA_PAN_SKIP_TERRAIN_CLAMP);
     data.extend_from_slice(&raw);
     Ok(())
 }
