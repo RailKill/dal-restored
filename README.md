@@ -1,54 +1,75 @@
 # DAL Restored
 
-Rust reimplementation of the Darkness and Light servers, plus Windows launchers
-for the original (patched) game client.
+Still in development. Open, locally playable, and fully unlocked.
 
-```
-server/    login/world/game/patch servers + dalctl supervisor
-launcher/  DAL_Restored_Local.exe / DAL_Restored_Online.exe sources
-xtask/     reproducible client patching, staging, packaging
-client/    game client files
-tools/     pristine client binaries used by the patch pipeline
-```
+Unofficial community preservation project for **Darkness and Light SEA**: a
+Rust implementation of game servers, plus Windows launchers and
+patches so the original game client can still be played with all the
+available heroes and maps.
 
-## Quick start (Windows)
 
-Requirements: Rust toolchain, Windows host for launcher/client testing.
+## Play
 
-Run the full stack the way users do:
+1. Go to the [Releases](https://github.com/RailKill/dal-restored/releases) page
+   and download the latest `dal-restored-<version>-windows-x64.zip`.
+2. Extract the whole archive to a writable folder (not `Program Files`).
+3. Run `DAL_Restored_Local.exe`:
+   - **Play Solo**: Completely offline, for Practice or PVM mode.
+   - **Host a LAN Server** or **Join a LAN Server**.
+   - Use **Allow LAN Through Firewall** once on the host PC if blocked.
 
-```
-cargo xtask stage
-dist\dev\DAL_Restored_Local.exe
-```
+Do not interact with friendlist, guilds, blocklist, and shop. The server
+does not respond to those requests yet and your client will wait indefinitely.
 
-`stage` builds debug `server/` + `launcher/` binaries, regenerates the patched
-client from `tools/pristine/` into `dist/dev/client/`, and assembles the
-release-like layout with both launchers. Use **Host Local Server** to start
-servers and the game, or **Join LAN Server** to connect to another host.
-Server logs appear in the hosting window and in `dist/dev/logs/server.log`.
-Use **Open dalctl Console** for the full admin TUI.
 
-Server-only development (TUI, logs, admin commands):
+## Current State
+Do not host the current release for public play on the internet just yet
+Key features are still missing, there is no server-side validation and there
+is no TLS functionality in the original client, packets are not encrypted
+over the wire.
 
-```
-scripts\run_all_developer_test.bat
-```
+For now, only play with people you trust via LAN, or online through
+a virtual network like Radmin VPN which supports many devices for free.
 
-This builds release server binaries and runs `dalctl up` with the TUI.
-Defaults: `PERSIST=0`, login 10000, world 10001, game 10003, patch 10002.
-Set `HEADLESS=1` for plain logs, `PERSIST=1` for SQLite persistence.
+This project restores heroes and maps that were in-development at the time.
+Feedback and playtesting is needed. See release notes for detailed
+implementations and improvements from the original client.
 
-## Common commands
 
-```
-cargo xtask patch           # regenerate client/DAL.run + DALPatch.run from pristine
-cargo xtask patch --check   # verify working client binaries match the patch pipeline
-cargo xtask stage           # runnable dev layout in dist/dev
-cargo xtask package --version v0.1.0 --out dist   # release zips
+## Roadmap
+
+- Shop (excluding Hero cards as they are all unlocked by default)
+- Friends
+- Guilds
+- Blocking and muting
+- Hero preview for Glam, Golsagh, and Illaroam
+- Server-side simulation and validation of game matches
+- Proper CRA, points, rewards calculation and awarding
+- Win/loss tracking
+- Applying and enforcing dishonor points
+- Webpage for user account registration
+- Public SEA server
+
+
+## Development
+
+`cargo xtask stage` builds the servers and launchers, regenerates the patched
+client from `tools/pristine/`, and writes `dist/dev`. Run
+`dist/dev/DAL_Restored_Local.exe` on Windows to test the full stack.
+
+```sh
 cargo test -p dal-servers
+cargo xtask stage --release           # runnable dev layout in dist/dev
+cargo xtask package --version v0.1.0  # release zips
 ```
 
-Client binary/data edits go in `xtask/src/patch.rs` (never hand-edit `client/DAL.run`,
-`client/DALPatch.run`, or `client/PACK/DATA_PACK.DRP`). See `GAME.md`, `PATCHER.md`, and `SERVER.md` for
-technical notes, and `launcher/END_USER_README.txt` for end-user instructions.
+Other useful commands:
+
+```sh
+cargo xtask patch          # regenerate DAL.run + DALPatch.run from pristine
+cargo xtask patch --check  # verify client binaries match the patch pipeline
+```
+
+Client binary/data changes go in `xtask/src/patch.rs`; never hand-edit
+`client/DAL.run`, `client/DALPatch.run`, or files under `client/PACK/`. See
+`GAME.md`, `PATCHER.md`, and `SERVER.md` for technical notes.
