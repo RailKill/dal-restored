@@ -80,6 +80,7 @@ Commands:
 * Thread-per-connection networking and synchronous storage remain; the service/storage split is in place for a later `tokio` + connection-pool migration.
 * Guilds and friends are not implemented in storage yet; old demo/fake social data was removed.
 * Gameplay match outcome parsing is not complete: `1013` raw submissions are recorded in `matches`, while profile CRA/rank changes come from admin commands (and character create/delete is fully persisted).
+* Gameplay `1015` relay policy (`gameplay_relay_decision` in `server/src/game/server.rs`): the client does not apply network-mode actions locally, so accepted commands are echoed to the sender and broadcast to the rest of the room. To prevent N-player multiplication of client-simulated world results, `0x07` ground-item drops and `0x0a`/`0x0b` XP/gold rewards are accepted only from the current room host (`room.host_client`, updated by existing host transfer on leave/disconnect); `0x0d` item acquisition is accepted only from the sender whose `local_slot` matches payload byte `+2`; `0x14` subtype `4` pickup interaction only from the sender whose local slot matches payload word `+6`. Non-authoritative copies are dropped with a `[game] dropped gameplay 1015 ...` log line. Other commands, including player-vs-player damage `0x06`, remain relayed from their sender unchanged.
 
 ## Launchers (`launcher/`)
 

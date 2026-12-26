@@ -2848,6 +2848,65 @@ fn select_character(session: &GameSession, requested: &str) -> CharacterRecord {
     guest_character(&session.state.common, &session.username)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameplayRelayDecision {
+    Allow,
+    DropNonHostWorldResult,
+    DropOwnerMismatch,
+}
+
+/// Decide whether a gameplay `1015` command may be relayed by the server.
+///
+/// The client simulates the whole 3D world locally; in network mode it sends
+/// resulting events to the server instead of applying them locally, so the
+/// server must echo accepted commands back to the sender as well as broadcast
+/// them to the rest of the room. Commands that every client re-generates from
+/// the same simulated event must be collapsed to one source:
+/// * `0x07` ground-item spawn, `0x0a` single-target XP/gold, `0x0b`
+///   multi-target XP/gold: world results, accepted from the current room host
+///   only (the host client is the single authority for neutral/world events).
+/// * `0x0d` item acquisition (payload byte `+2` = recipient slot): accepted
+///   only from the player occupying that slot.
+/// * `0x14` subtype `4` pickup interaction (word `+6` = picker slot): accepted
+///   only from the picking player's client.
+///
+/// All other commands (movement, skills, player-vs-player damage `0x06`, ...)
+/// are relayed from their sender unchanged.
+fn gameplay_relay_decision(
+    cmd: &[u8],
+    sender_client_id: u64,
+    sender_slot: u8,
+    host_client: Option<u64>,
+) -> GameplayRelayDecision {
+    let Some(&typ) = cmd.first() else {
+        return GameplayRelayDecision::Allow;
+    };
+    match typ {
+        0x07 | 0x0a | 0x0b => {
+            if host_client == Some(sender_client_id) {
+                GameplayRelayDecision::Allow
+            } else {
+                GameplayRelayDecision::DropNonHostWorldResult
+            }
+        }
+        0x0d => match cmd.get(2) {
+            Some(&slot) if slot == sender_slot => GameplayRelayDecision::Allow,
+            _ => GameplayRelayDecision::DropOwnerMismatch,
+        },
+        0x14 if cmd.get(2) == Some(&0x04) => {
+            let picker_slot = cmd
+                .get(6..8)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+            if picker_slot == Some(sender_slot as u16) {
+                GameplayRelayDecision::Allow
+            } else {
+                GameplayRelayDecision::DropOwnerMismatch
+            }
+        }
+        _ => GameplayRelayDecision::Allow,
+    }
+}
+
 fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()> {
     let g = |off: usize| -> u32 {
         u32::from_le_bytes([
@@ -2988,6 +3047,11 @@ fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()
     }
     let count = payload[0] as usize;
     let sender_slot = payload[1];
+    let local_slot = session.local_slot() as u8;
+    let host_client = session.room_index.and_then(|room_index| {
+        let rooms = session.state.rooms.lock().unwrap();
+        rooms.get(room_index).and_then(|room| room.host_client)
+    });
     let mut off = 0x08usize;
     let mut echo_cmds: Vec<Vec<u8>> = Vec::new();
     let mut confirm = false;
@@ -3024,12 +3088,22 @@ fn handle_stage_sync(session: &mut GameSession, payload: &[u8]) -> io::Result<()
                 confirm = true;
             }
         } else if end > off + 2 {
-            echo_cmds.push(payload[off..end].to_vec());
+            let cmd = &payload[off..end];
+            match gameplay_relay_decision(cmd, session.client_id, local_slot, host_client) {
+                GameplayRelayDecision::Allow => echo_cmds.push(cmd.to_vec()),
+                GameplayRelayDecision::DropNonHostWorldResult => log::log(&format!(
+                    "[game] dropped gameplay 1015 cmd=0x{typ:02X} from non-host user={:?}",
+                    session.username
+                )),
+                GameplayRelayDecision::DropOwnerMismatch => log::log(&format!(
+                    "[game] dropped gameplay 1015 cmd=0x{typ:02X} owner mismatch slot={local_slot} user={:?}",
+                    session.username
+                )),
+            }
         }
         off = end;
     }
     let batch_time = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let local_slot = session.local_slot() as u8;
     let occupied = session.current_room_occupied();
     if !session.gameplay_ready_sent {
         session.gameplay_ready_sent = true;
@@ -3535,4 +3609,69 @@ mod tests {
         pvm.start_playing_clock();
         assert!(pvm.playing_deadline.is_some());
     }
+    #[test]
+    fn gameplay_relay_filters_duplicate_world_results_and_pickups() {
+        // World-result events are accepted only from the current host.
+        let drop = vec![0x07, 0x10, 0, 0, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0];
+        let xp = vec![0x0a, 0x08, 0, 0, 6, 0, 0x10, 0x27];
+        let multi_xp = vec![0x0b, 0x14, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for cmd in [&drop, &xp, &multi_xp] {
+            assert_eq!(
+                gameplay_relay_decision(cmd, 100, 0, Some(100)),
+                GameplayRelayDecision::Allow
+            );
+            assert_eq!(
+                gameplay_relay_decision(cmd, 200, 6, Some(100)),
+                GameplayRelayDecision::DropNonHostWorldResult
+            );
+            assert_eq!(
+                gameplay_relay_decision(cmd, 200, 6, None),
+                GameplayRelayDecision::DropNonHostWorldResult
+            );
+        }
+
+        // Item acquisition is accepted only from the slot it credits.
+        let acquire_slot0 = vec![0x0d, 0x0c, 0, 0xff, 0xff, 0xff, 3, 0, 1, 0, 0, 0];
+        assert_eq!(
+            gameplay_relay_decision(&acquire_slot0, 200, 0, Some(100)),
+            GameplayRelayDecision::Allow
+        );
+        assert_eq!(
+            gameplay_relay_decision(&acquire_slot0, 100, 6, Some(100)),
+            GameplayRelayDecision::DropOwnerMismatch
+        );
+        assert_eq!(
+            gameplay_relay_decision(&[0x0d, 0x0c], 200, 0, Some(100)),
+            GameplayRelayDecision::DropOwnerMismatch
+        );
+
+        // Pickup interaction carries the picker slot at word +6.
+        let pickup_slot6 = vec![0x14, 0x08, 4, 1, 7, 0, 6, 0];
+        assert_eq!(
+            gameplay_relay_decision(&pickup_slot6, 200, 6, Some(100)),
+            GameplayRelayDecision::Allow
+        );
+        assert_eq!(
+            gameplay_relay_decision(&pickup_slot6, 100, 0, Some(100)),
+            GameplayRelayDecision::DropOwnerMismatch
+        );
+        assert_eq!(
+            gameplay_relay_decision(&[0x14, 0x08, 4, 1, 7, 0], 200, 6, Some(100)),
+            GameplayRelayDecision::DropOwnerMismatch
+        );
+
+        // Control/non-result commands stay relayed from every sender,
+        // including a non-host player's damage command (0x06).
+        let damage = vec![0x06, 0x0c, 3, 0, 0, 0, 6, 0, 0xf4, 0x01, 0, 0];
+        assert_eq!(
+            gameplay_relay_decision(&damage, 200, 6, Some(100)),
+            GameplayRelayDecision::Allow
+        );
+        let ready = vec![0x14, 0x08, 0x0a, 0, 0, 0, 6, 0];
+        assert_eq!(
+            gameplay_relay_decision(&ready, 200, 6, Some(100)),
+            GameplayRelayDecision::Allow
+        );
+    }
+
 }
