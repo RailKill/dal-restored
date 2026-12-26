@@ -61,6 +61,16 @@ fn find_rc() -> Option<PathBuf> {
     None
 }
 
+/// Format a path for a quoted RC string: resolve `..` segments and double
+/// every backslash so `rc.exe` does not treat sequences like `\a` in
+/// `..\assets` as escape characters.
+fn rc_string(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.replace('\\', "\\\\")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../assets/images/icon_local.ico");
@@ -83,25 +93,45 @@ fn main() {
     let script = out.join("launcher_icons.rc");
     let res = out.join("launcher_icons.res");
     let rc_text = format!(
-        "1 ICON \"{}\"\n2 ICON \"{}\"\n",
-        local.display(),
-        online.display()
+        "1 ICON \"{}\"\r\n2 ICON \"{}\"\r\n",
+        rc_string(&local),
+        rc_string(&online)
     );
     if fs::write(&script, rc_text).is_err() {
         return;
     }
-    let status = Command::new(&rc)
+    let output = Command::new(&rc)
         .arg("/nologo")
         .arg("/fo")
         .arg(&res)
         .arg(&script)
-        .status();
-    match status {
-        Ok(s) if s.success() => {
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
             println!("cargo:rustc-link-arg={}", res.display());
         }
-        _ => {
-            println!("cargo:warning=failed to compile launcher icon resource with {}", rc.display());
+        Ok(out) => {
+            let detail = String::from_utf8_lossy(&out.stderr);
+            let detail = detail.trim();
+            if detail.is_empty() {
+                println!(
+                    "cargo:warning=failed to compile launcher icon resource with {} ({})",
+                    rc.display(),
+                    out.status
+                );
+            } else {
+                println!(
+                    "cargo:warning=failed to compile launcher icon resource with {}: {}",
+                    rc.display(),
+                    detail
+                );
+            }
+        }
+        Err(err) => {
+            println!(
+                "cargo:warning=failed to run launcher icon resource compiler {}: {err}",
+                rc.display()
+            );
         }
     }
 }
