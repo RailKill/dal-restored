@@ -36,7 +36,7 @@ more complex problems. Pi coding agent was used.
 
 ## Current State
 
-Do not interact with friendlist, guilds, blocklist, and shop. The current
+Do not interact with friendlist, guilds, blocklist, and CRA shop. The current
 server build does not respond to those requests yet and your client will
 wait indefinitely. This project restores heroes and maps that were
 in-development at the time. Feedback and further playtesting is needed.
