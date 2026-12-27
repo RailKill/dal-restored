@@ -92,6 +92,10 @@ jobs:
     if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.release) }}
     runs-on: ubuntu-latest
     steps:
+      # gh release/create --generate-notes needs the git repo (tags/history).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -101,10 +105,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ls -l dist
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" dist/*.zip --clobber
+          if gh release view "$VERSION" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/*.zip -R "${{ github.repository }}" --clobber
           else
             gh release create "$VERSION" dist/*.zip \
+              -R "${{ github.repository }}" \
               --draft \
               --title "DAL Restored $VERSION" \
               --generate-notes
