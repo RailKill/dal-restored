@@ -3464,8 +3464,17 @@ enum GameplayRelayDecision {
 ///   only from the player occupying that slot.
 /// * `0x14` subtype `4` pickup interaction (word `+6` = picker slot): accepted
 ///   only from the picking player's client.
+/// * `0x0c` skill-slot activation, `0x16` skill event, `0x11` skill apply:
+///   player-hero entities occupy array indices `0..=11` equal to their room
+///   slot. Every client executes these events from the same simulation and
+///   re-emits the resulting skill event, so a caster's duplicated skill-event
+///   commands arrive once from the caster and once from the other client.
+///   Accept them only from the slot that owns the caster entity (word `+4`
+///   when it is a player slot); otherwise Phantom-style temporary caster
+///   flags are applied twice and the one-shot expiry tick leaves the extra
+///   invulnerable/immobile count behind.
 ///
-/// All other commands (movement, skills, player-vs-player damage `0x06`, ...)
+/// All other commands (movement, player-vs-player damage `0x06`, ...)
 /// are relayed from their sender unchanged.
 fn gameplay_relay_decision(
     cmd: &[u8],
@@ -3475,6 +3484,10 @@ fn gameplay_relay_decision(
 ) -> GameplayRelayDecision {
     let Some(&typ) = cmd.first() else {
         return GameplayRelayDecision::Allow;
+    };
+    let caster_entity = || -> Option<u16> {
+        cmd.get(4..6)
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
     };
     match typ {
         0x07 | 0x0a | 0x0b => {
@@ -3498,6 +3511,12 @@ fn gameplay_relay_decision(
                 GameplayRelayDecision::DropOwnerMismatch
             }
         }
+        0x0c | 0x11 | 0x16 => match caster_entity() {
+            Some(entity) if entity < 12 && entity != sender_slot as u16 => {
+                GameplayRelayDecision::DropOwnerMismatch
+            }
+            _ => GameplayRelayDecision::Allow,
+        },
         _ => GameplayRelayDecision::Allow,
     }
 }
@@ -4621,6 +4640,34 @@ mod tests {
         assert_eq!(
             gameplay_relay_decision(&[0x14, 0x08, 4, 1, 7, 0], 200, 6, Some(100)),
             GameplayRelayDecision::DropOwnerMismatch
+        );
+
+        // Skill activation / effect events for a player hero (entity index =
+        // slot) are accepted only from that player's client. This prevents
+        // Phantom-style double application from the other client's re-emit.
+        let skill_events: [&[u8]; 3] = [
+            // 0x0c cast slot 2 on entity 0 (Grain) from slot 0.
+            &[0x0c, 0x08, 0, 0, 0, 0, 2, 0],
+            // 0x16 skill event on entity 0.
+            &[0x16, 0x0c, 0xff, 0xff, 0, 0, 0x54, 0, 0x3d, 0x02, 0xf6, 0x0a],
+            // 0x11 skill apply on entity 0.
+            &[0x11, 0x10, 0x54, 0, 0, 0, 0xff, 0xff, 0x5e, 0x02, 0xf6, 0x0a, 0xff, 0xff, 1, 0],
+        ];
+        for cmd in skill_events {
+            assert_eq!(
+                gameplay_relay_decision(cmd, 100, 0, Some(100)),
+                GameplayRelayDecision::Allow
+            );
+            assert_eq!(
+                gameplay_relay_decision(cmd, 200, 7, Some(100)),
+                GameplayRelayDecision::DropOwnerMismatch
+            );
+        }
+        // Non-player entities (index >= 12) and short packets stay allowed.
+        let summon_event = vec![0x16, 0x0c, 0x34, 0x12, 0xd0, 0x04, 0x54, 0, 0, 0, 0, 0];
+        assert_eq!(
+            gameplay_relay_decision(&summon_event, 200, 7, Some(100)),
+            GameplayRelayDecision::Allow
         );
 
         // Control/non-result commands stay relayed from every sender,
