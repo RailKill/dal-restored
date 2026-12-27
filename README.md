@@ -8,7 +8,9 @@
 Unofficial community preservation project for **Darkness and Light SEA**;
 a Rust implementation of game servers plus Windows launchers and
 patches so the original game client can still be played with all the
-available heroes and maps.
+available heroes and maps. Reverse-engineered with Ghidra and a
+locally hosted Qwen4-35B-A3B, with Deepseek Flash-V4.1-Flash-1214 for
+more complex problems. Pi coding agent was used.
 
 <p align="center">
   <img width="400" alt="Screenshot of PVP mode in the DAL client." src="https://github.com/user-attachments/assets/edefea4f-b310-4724-9edd-c59a3c0b55fa" />
