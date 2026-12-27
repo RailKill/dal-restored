@@ -3679,14 +3679,12 @@ fn process_draw_command(
                     }
                 }
             }
-            3 => {
-                if room.draw_pending.take().is_some() {
-                    relay = Some(payload::gameplay_control_command(
-                        0x09,
-                        3,
-                        u16::from(local_slot),
-                    ));
-                }
+            3 if room.draw_pending.take().is_some() => {
+                relay = Some(payload::gameplay_control_command(
+                    0x09,
+                    3,
+                    u16::from(local_slot),
+                ));
             }
             _ => {}
         }

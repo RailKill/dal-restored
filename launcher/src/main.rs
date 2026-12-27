@@ -271,11 +271,11 @@ fn ipv4_adapter_candidates() -> Vec<LanCandidate> {
                 let ip_string = fixed_cstr(&(*ip_node).IpAddress.String);
                 if let Ok(ip) = ip_string.parse::<Ipv4Addr>() {
                     let octets = ip.octets();
-                    let usable = !ip.is_unspecified()
-                        && !ip.is_loopback()
-                        && !ip.is_multicast()
-                        && !ip.is_broadcast()
-                        && !(octets[0] == 169 && octets[1] == 254);
+                    let usable = !(ip.is_unspecified()
+                        || ip.is_loopback()
+                        || ip.is_multicast()
+                        || ip.is_broadcast()
+                        || (octets[0] == 169 && octets[1] == 254));
                     if usable {
                         let mut s = score;
                         if ip.is_private() {

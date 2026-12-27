@@ -428,6 +428,7 @@ unsafe fn load_window_icon(root: &Path) -> HICON {
     if !h.is_null() { h } else { std::ptr::null_mut() }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn gp_round_rect(
     g: *mut GpGraphics,
     x: i32,
@@ -497,6 +498,7 @@ unsafe fn gp_round_rect(
 }
 
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_text_gdi(
     hdc: HDC,
     text: &str,
@@ -517,6 +519,7 @@ unsafe fn draw_text_gdi(
     SelectObject(hdc, old);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_text_center(
     hdc: HDC,
     text: &str,
@@ -566,6 +569,7 @@ unsafe fn draw_bitmap_in(
     GdipDrawImageRectI(g, bmp as *mut GpImage, x, y, w, h);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn add_control(
     parent: HWND,
     class: &str,
@@ -1224,12 +1228,10 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT) {
             22,
             DT_LEFT | DT_SINGLELINE,
         );
+    } else if id == ID_HOST_ADAPTER {
+        draw_text_center(hdc, &format!("{text}  v"), fonts.button, text_color, x, y, w, h);
     } else {
-        if id == ID_HOST_ADAPTER {
-            draw_text_center(hdc, &format!("{text}  v"), fonts.button, text_color, x, y, w, h);
-        } else {
-            draw_text_center(hdc, &text, fonts.button, text_color, x, y, w, h);
-        }
+        draw_text_center(hdc, &text, fonts.button, text_color, x, y, w, h);
     }
     if (item.itemState & ODS_FOCUS) != 0 && !disabled {
         // Subtle keyboard focus outline.
@@ -2143,9 +2145,7 @@ fn spawn_log_reader<R: Read + Send + 'static>(
             match reader.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    let text = line
-                        .trim_end_matches(|c| c == '\r' || c == '\n')
-                        .to_string();
+                    let text = line.trim_end_matches(['\r', '\n']).to_string();
                     if let Ok(mut file) = log_file.lock() {
                         let _ = file.write_line(&text);
                     }
@@ -2520,7 +2520,7 @@ fn listening_tcp_owners_checked() -> Option<Vec<(u16, u32)>> {
     if size == 0 {
         return Some(Vec::new());
     }
-    let words = (size as usize + 3) / 4;
+    let words = (size as usize).div_ceil(4);
     let mut buf = vec![0u32; words.max(1)];
     let mut size2 = size;
     let ret = unsafe {
@@ -3009,7 +3009,7 @@ fn run_firewall_elevated(root: &Path) -> Result<(), String> {
         info.lpVerb = verb_w.as_ptr();
         info.lpFile = exe_w.as_ptr();
         info.lpParameters = params_w.as_ptr();
-        info.nShow = SW_HIDE as i32;
+        info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(1223) {

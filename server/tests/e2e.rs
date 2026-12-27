@@ -291,7 +291,7 @@ fn e2e_pvp_team_switch_to_pvm_six_player_map_compacts_host() {
     assert_eq!(&ack.payload[..2], &[1, 0]);
     let roster = read_until(&mut game, OP_ROOM_ROSTER).unwrap();
     assert_eq!(roster.payload[0x3D + 6 * 5], 2);
-    assert_eq!(roster.payload[0x3D + 0 * 5], 0);
+    assert_eq!(roster.payload[0x3D], 0);
 
     // Modify the waiting room to PVM. Default PVM map 5 still has 12 slots,
     // so the host remains in second-team slot 6.
