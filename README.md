@@ -28,10 +28,6 @@ more complex problems. Pi coding agent was used.
    - **Host a LAN Server** or **Join a LAN Server**.
    - Use **Allow LAN Through Firewall** once on the host PC if blocked.
 
-Do not interact with friendlist, guilds, blocklist, and shop. The current
-server build does not respond to those requests yet and your client will
-wait indefinitely.
-
 <p align="center">
   <img width="400" alt="Screenshot of the local launcher's main view." src="https://github.com/user-attachments/assets/8932c982-6790-4e59-bff0-3179e237bf99" />
   <img width="400" alt="Screenshot of the local launcher's server host view." src="https://github.com/user-attachments/assets/d731d5c1-c51b-4012-afcc-7e7b04abf2a9" />
@@ -40,6 +36,13 @@ wait indefinitely.
 
 ## Current State
 
+Do not interact with friendlist, guilds, blocklist, and shop. The current
+server build does not respond to those requests yet and your client will
+wait indefinitely. This project restores heroes and maps that were
+in-development at the time. Feedback and further playtesting is needed.
+See release notes for detailed implementations and improvements from the
+original client.
+
 > [!CAUTION]
 > Do not host the current release for public play on the internet just yet.
 > Key features are still missing, there is no server-side validation and there
@@ -47,10 +50,6 @@ wait indefinitely.
 > over the wire. For now, only play with people you trust via LAN, or online
 > through a virtual network like Radmin VPN which supports many devices
 > for free.
-
-This project restores heroes and maps that were in-development at the time.
-Feedback and further playtesting is needed. See release notes for detailed
-implementations and improvements from the original client.
 
 
 ## Roadmap
@@ -65,7 +64,7 @@ implementations and improvements from the original client.
 - [ ] Win/loss tracking
 - [ ] Applying and enforcing dishonor points
 - [ ] Relay server to wrap game connection in TLS
-- [ ] Webpage for user account registration
+- [ ] Webpage for self-service user account registration
 - [ ] Public SEA server
 
 
